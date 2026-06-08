@@ -4,8 +4,7 @@
 
 typedef struct Cms Cms;
 
-Cms *cms_create(int sample_rate);
-void cms_destroy(Cms *cms);
+Cms *cms_init(int sample_rate);
 void cms_reset(Cms *cms);
 
 void cms_sample(Cms *cms, int32_t output[2]);

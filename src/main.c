@@ -25,6 +25,7 @@
 #define TANDY_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define CMS_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define MODE_FALLBACK_US 500000u
+#define HOT_CALLER __attribute__((flatten))
 
 typedef enum {
     LPT_MODE_COVOX,
@@ -169,7 +170,7 @@ static void dss_push(const uint8_t data) {
     }
 }
 
-[[noreturn]] void tandy_core() {
+[[noreturn]] void HOT_CALLER tandy_core() {
     uint64_t nextSampleAt = time_us_64();
     AudioSampleClock sampleClock;
     audio_sample_clock_init(&sampleClock, TANDY_SAMPLE_RATE);
@@ -185,7 +186,7 @@ static void dss_push(const uint8_t data) {
     }
 }
 
-[[noreturn]] void cms_core() {
+[[noreturn]] void HOT_CALLER cms_core() {
     uint64_t nextSampleAt = time_us_64();
     AudioSampleClock sampleClock;
     audio_sample_clock_init(&sampleClock, CMS_SAMPLE_RATE);
@@ -334,7 +335,7 @@ static void lpt_handle_dss(LptBus current) {
     }
 }
 
-static void lpt_handle_tandy(LptBus current) {
+static void HOT_CALLER lpt_handle_tandy(LptBus current) {
     LptBus previous = previousBus;
     previousBus = current;
 
@@ -346,7 +347,7 @@ static void lpt_handle_tandy(LptBus current) {
     }
 }
 
-static void lpt_handle_cms(LptBus current) {
+static void HOT_CALLER lpt_handle_cms(LptBus current) {
     LptBus previous = previousBus;
     previousBus = current;
 
@@ -502,12 +503,12 @@ int main() {
 
     pwm_init(audio_pwm_slice, &config, true);
 
-    dssChip = dss_create();
+    dssChip = dss_init();
     dss_status_disable();
     audio_output_mono_8bit(128);
 
-    tandyChip = tandy_create(TANDY_SAMPLE_RATE);
-    cmsChip = cms_create(CMS_SAMPLE_RATE);
+    tandyChip = tandy_init(TANDY_SAMPLE_RATE);
+    cmsChip = cms_init(CMS_SAMPLE_RATE);
     OPL_Pico_Init(0x388);
 
     multicore_reset_core1();

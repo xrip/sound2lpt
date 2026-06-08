@@ -1,16 +1,11 @@
 #include "cms.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #pragma GCC optimize("Ofast")
 
 #ifndef CMS_MASTER_CLOCK
 #define CMS_MASTER_CLOCK 7159090
-#endif
-
-#ifndef CMS_DEFAULT_SAMPLE_RATE
-#define CMS_DEFAULT_SAMPLE_RATE 24000
 #endif
 
 #define CMS_CHIPS 2
@@ -57,26 +52,16 @@ struct Cms {
     uint8_t latchedData;
 };
 
-Cms *cms_create(int sample_rate) {
-    Cms *cms = calloc(1, sizeof(*cms));
+static Cms cmsInstance;
 
-    if (!cms) {
-        return NULL;
-    }
+Cms *cms_init(int sample_rate) {
+    cmsInstance.sampleRate = sample_rate;
+    cms_reset(&cmsInstance);
 
-    cms->sampleRate = sample_rate > 0 ? sample_rate : CMS_DEFAULT_SAMPLE_RATE;
-    return cms;
-}
-
-void cms_destroy(Cms *cms) {
-    free(cms);
+    return &cmsInstance;
 }
 
 void cms_reset(Cms *cms) {
-    if (!cms) {
-        return;
-    }
-
     const int sampleRate = cms->sampleRate;
 
     memset(cms, 0, sizeof(*cms));
@@ -84,10 +69,6 @@ void cms_reset(Cms *cms) {
 }
 
 void cms_sample(Cms *cms, int32_t output[2]) {
-    if (!cms) {
-        return;
-    }
-
     for (int chip = 0; chip < CMS_CHIPS; chip++) {
         if (!(cms->registers[chip][0x1c] & 1)) {
             continue;
@@ -148,10 +129,6 @@ void cms_sample(Cms *cms, int32_t output[2]) {
 }
 
 void cms_out(Cms *cms, uint16_t address, uint8_t value) {
-    if (!cms) {
-        return;
-    }
-
     const int chip = (address & 2) >> 1;
     int voice;
 
@@ -225,10 +202,6 @@ void cms_out(Cms *cms, uint16_t address, uint8_t value) {
 }
 
 uint8_t cms_in(Cms *cms, uint16_t address) {
-    if (!cms) {
-        return 0xff;
-    }
-
     switch (address & 0x0f) {
         case 0x01:
             return cms->selectedRegister[0];

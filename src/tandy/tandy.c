@@ -10,7 +10,6 @@
 
 #include "tandy.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #pragma GCC optimize("Ofast")
@@ -44,38 +43,22 @@ struct Tandy {
 };
 
 static uint32_t tandy_step_from_divisor(Tandy *tandy, uint16_t divisor) {
-    if (!tandy->sampleRate) {
-        return 0;
-    }
-
     return (uint32_t)(
         ((uint64_t)TANDY_INTERNAL_CLOCK << TANDY_FRAC_BITS) /
         ((uint64_t)tandy->sampleRate * (divisor ? divisor : 0x400u))
     );
 }
 
-Tandy *tandy_create(uint32_t sample_rate) {
-    Tandy *tandy = calloc(1, sizeof(*tandy));
+static Tandy tandyInstance;
 
-    if (!tandy) {
-        return NULL;
-    }
+Tandy *tandy_init(uint32_t sample_rate) {
+    tandyInstance.sampleRate = sample_rate;
+    tandy_reset(&tandyInstance);
 
-    tandy->sampleRate = sample_rate;
-    tandy_reset(tandy);
-
-    return tandy;
-}
-
-void tandy_destroy(Tandy *tandy) {
-    free(tandy);
+    return &tandyInstance;
 }
 
 void tandy_reset(Tandy *tandy) {
-    if (!tandy) {
-        return;
-    }
-
     const uint32_t sampleRate = tandy->sampleRate;
 
     memset(tandy, 0, sizeof(*tandy));
@@ -86,10 +69,6 @@ void tandy_reset(Tandy *tandy) {
 
 void tandy_out(Tandy *tandy, uint16_t address, uint8_t data) {
     (void)address;
-
-    if (!tandy) {
-        return;
-    }
 
     uint8_t reg = (data >> 4) & 7;
 
@@ -152,10 +131,6 @@ void tandy_out(Tandy *tandy, uint16_t address, uint8_t data) {
 }
 
 void tandy_generate(Tandy *tandy, int32_t *output, uint32_t frames) {
-    if (!tandy || !output) {
-        return;
-    }
-
     for (uint32_t frame = 0; frame < frames; frame++) {
         int32_t result = 0;
 

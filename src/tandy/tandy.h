@@ -17,8 +17,7 @@ extern "C" {
 
 typedef struct Tandy Tandy;
 
-Tandy *tandy_create(uint32_t sample_rate);
-void tandy_destroy(Tandy *tandy);
+Tandy *tandy_init(uint32_t sample_rate);
 void tandy_reset(Tandy *tandy);
 
 void tandy_out(Tandy *tandy, uint16_t address, uint8_t data);
