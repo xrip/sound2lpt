@@ -1924,14 +1924,18 @@ void OPL_writeReg(OPL *opl, uint32_t reg, uint8_t data) {
 #if !EMU8950_NO_TIMER
             latch_timer1(opl);
 #else
+#if !EMU8950_NO_WARNINGS
             printf("WARNING TIMER1 LATCH\n");
+#endif
 #endif
         }
         if (data & 0x02) {
 #if !EMU8950_NO_TIMER
             latch_timer2(opl);
 #else
+#if !EMU8950_NO_WARNINGS
             printf("WARNING TIMER2 LATCH\n");
+#endif
 #endif
         }
 
@@ -1941,9 +1945,11 @@ void OPL_writeReg(OPL *opl, uint32_t reg, uint8_t data) {
 #if !EMU8950_NO_TIMER
             opl->csm_mode = (data >> 7) & 1;
 #else
+#if !EMU8950_NO_WARNINGS
             if ((data >> 7) & 1) {
                 printf("WARNING SET CSM MODE\n");
             }
+#endif
 #endif
             opl->notesel = (data >> 6) & 1;
         }

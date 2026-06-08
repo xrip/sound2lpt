@@ -36,22 +36,48 @@ add_executable(${PROJECT_NAME}
 
         src/tandy/tandy.c
         src/cms/cms.c
+        opl/emu8950.c
+        opl/tll_table_flash.c
+        opl/slot_render.cpp
+        opl/slot_render_pico.S
+        opl/opl_pico.c
 )
 
-pico_generate_pio_header(${PROJECT_NAME}
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/lpt.pio
-        OUTPUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/
-)
+option(SOUND2LPT_GENERATE_PIO_HEADER "Regenerate src/lpt.pio.h from src/lpt.pio" OFF)
+if(SOUND2LPT_GENERATE_PIO_HEADER)
+        pico_generate_pio_header(${PROJECT_NAME}
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/lpt.pio
+                OUTPUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/
+        )
+endif()
 
 target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
+        ${CMAKE_CURRENT_LIST_DIR}/opl
+        ${CMAKE_CURRENT_LIST_DIR}/opl/ymfm/src
 )
 
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+        USE_EMU8950_OPL=1
+        EMU8950_ASM=1
+        EMU8950_TLL_FLASH=1
+        EMU8950_NO_FLOAT=1
+        EMU8950_NO_RATECONV=1
+        EMU8950_NO_TIMER=1
+        EMU8950_NO_TEST_FLAG=1
+        EMU8950_NO_WARNINGS=1
+)
+
+target_compile_options(${PROJECT_NAME} PRIVATE -fms-extensions)
+
 target_link_libraries(${PROJECT_NAME} PRIVATE
+        pico_stdlib
         pico_runtime
         pico_multicore
         hardware_pio
         hardware_pwm
+        hardware_timer
+        hardware_interp
 )
 
 # Post-build step: increment build number and copy firmware files with incremental suffix

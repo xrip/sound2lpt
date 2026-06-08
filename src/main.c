@@ -1,15 +1,25 @@
+#include <stdbool.h>
+#include <stdint.h>
+
 #include <hardware/clocks.h>
 #include <hardware/pwm.h>
 #include <hardware/gpio.h>
+#include <hardware/pio.h>
+#include <hardware/sync.h>
 #include <pico/multicore.h>
+#include <pico/stdlib.h>
 #include "hardware/structs/vreg_and_chip_reset.h"
 
 #include "lpt.pio.h"
-#include "cms/cms.h"
-#include "tandy/tandy.h"
+#include "opl.h"
+#include "config.h"
 
 #define AUDIO_LEFT_PIN 14
 #define AUDIO_RIGHT_PIN 15
+#define OPL_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
+
+#define OPL_QUEUE_SIZE 128u
+#define OPL_QUEUE_MASK (OPL_QUEUE_SIZE - 1u)
 
 typedef enum {
     LPT_MODE_UNKNOWN,
@@ -30,26 +40,41 @@ typedef struct {
     int tnd;
 } ModeScore;
 
-LptMode currentMode;
-ModeScore modeScore;
+static volatile LptMode currentMode = LPT_MODE_UNKNOWN;
+static volatile LptMode requestedCoreMode = LPT_MODE_UNKNOWN;
+static ModeScore modeScore;
+
+typedef struct {
+    uint16_t reg;
+    uint8_t value;
+} OplCommand;
+
+static volatile uint8_t pcmLeft = 128;
+static volatile uint8_t pcmRight = 128;
+static volatile uint32_t oplQueueHead;
+static volatile uint32_t oplQueueTail;
+static OplCommand oplQueue[OPL_QUEUE_SIZE];
+static uint16_t oplLatchedAddress;
+static uint32_t modeEvents;
 
 static uint audio_pwm_slice;
 static uint pwm_channel_left;
 static uint pwm_channel_right;
+static LptMode activeCoreMode = LPT_MODE_UNKNOWN;
+static bool core1Running;
 
-// Вся генерация звука происходит на Core 0 или его прерываниях
-[[noreturn]] void sound_core() {
-    Tandy *tandy = tandy_create(44100);
-    Cms *cms = cms_create(44100);
+static void lpt_set_mode(LptMode mode);
 
-    while (true) {
-        int32_t sample[2] = {0, 0};
-        tandy_sample(tandy, sample);
-        cms_sample(cms, sample);
+static inline uint32_t audio_sample_period_us(const uint32_t sampleRate, uint32_t *accumulator) {
+    *accumulator += 1000000u % sampleRate;
+    uint32_t period = 1000000u / sampleRate;
 
-        __wfe();
-        tight_loop_contents();
+    if (*accumulator >= sampleRate) {
+        *accumulator -= sampleRate;
+        period++;
     }
+
+    return period;
 }
 
 static inline void audio_output(const uint16_t left_sample, const uint16_t right_sample) {
@@ -72,17 +97,167 @@ static inline void audio_output_16bit(const int16_t left_sample, const int16_t r
     audio_output((uint16_t)(left_sample  + 32768) >> 5, (uint16_t)(right_sample  + 32768) >> 5);
 }
 
+static inline int16_t clamp16(const int32_t sample) {
+    if (sample > 32767) {
+        return 32767;
+    }
+
+    if (sample < -32768) {
+        return -32768;
+    }
+
+    return (int16_t) sample;
+}
+
+static inline void pcm_set_mono(const uint8_t sample) {
+    pcmLeft = sample;
+    pcmRight = sample;
+    audio_output_8bit(sample, sample);
+}
+
+static inline void pcm_set_stereo_on_1(const LptBus current) {
+    if (current.strobe) {
+        pcmRight = current.data;
+    } else {
+        pcmLeft = current.data;
+    }
+
+    audio_output_8bit(pcmLeft, pcmRight);
+}
+
+static void opl_queue_write(const uint16_t reg, const uint8_t value) {
+    const uint32_t head = oplQueueHead;
+    const uint32_t tail = oplQueueTail;
+
+    if ((head - tail) >= OPL_QUEUE_SIZE) {
+        return;
+    }
+
+    oplQueue[head & OPL_QUEUE_MASK] = (OplCommand) {
+        .reg = reg,
+        .value = value,
+    };
+
+    __dmb();
+    oplQueueHead = head + 1;
+    __sev();
+}
+
+static void opl_drain_queue(void) {
+    while (oplQueueTail != oplQueueHead) {
+        const OplCommand command = oplQueue[oplQueueTail & OPL_QUEUE_MASK];
+        oplQueueTail++;
+        OPL_Pico_WriteRegister(command.reg, command.value);
+    }
+}
+
+static void opl_sample(int16_t *left, int16_t *right) {
+    int32_t sample = 0;
+
+    OPL_Pico_simple(&sample, 1);
+
+    *left = clamp16(sample);
+    *right = clamp16(sample);
+}
+
+// OPL2 owns Core 1 while the active mode is LPT_MODE_OPL2LPT.
+[[noreturn]] void opl2_core() {
+    OPL_Pico_Init(0x388);
+
+    uint64_t nextSampleAt = time_us_64();
+    uint32_t samplePeriodAccumulator = 0;
+
+    while (true) {
+        busy_wait_until(from_us_since_boot(nextSampleAt));
+        nextSampleAt += audio_sample_period_us(OPL_SAMPLE_RATE, &samplePeriodAccumulator);
+
+        opl_drain_queue();
+
+        int16_t left = 0;
+        int16_t right = 0;
+
+        opl_sample(&left, &right);
+        audio_output_16bit(left, right);
+    }
+}
+
+static void opl_queue_clear(void) {
+    oplQueueTail = oplQueueHead;
+}
+
+static void core1_stop(void) {
+    if (!core1Running) {
+        return;
+    }
+
+    multicore_reset_core1();
+    core1Running = false;
+}
+
+static void core1_apply_mode(const LptMode mode) {
+    if (mode == activeCoreMode) {
+        return;
+    }
+
+    const LptMode previousMode = activeCoreMode;
+
+    core1_stop();
+    activeCoreMode = mode;
+
+    if (previousMode == LPT_MODE_OPL2LPT && mode != LPT_MODE_OPL2LPT) {
+        opl_queue_clear();
+    }
+
+    if (mode == LPT_MODE_OPL2LPT) {
+        multicore_launch_core1(opl2_core);
+        core1Running = true;
+    }
+}
+
+static void lpt_update_mode(void) {
+    modeEvents++;
+
+    if (modeScore.dss >= 12) {
+        lpt_set_mode(LPT_MODE_DSS);
+        return;
+    }
+
+    if (modeScore.cms >= 16) {
+        lpt_set_mode(LPT_MODE_CMS2LPT);
+        return;
+    }
+
+    if (modeScore.opl2 >= 12) {
+        lpt_set_mode(LPT_MODE_OPL2LPT);
+        return;
+    }
+
+    if (modeScore.stereo >= 12) {
+        lpt_set_mode(LPT_MODE_STEREO_ON_1);
+        return;
+    }
+
+    if (modeEvents < 32) {
+        return;
+    }
+
+    if (modeScore.covox >= modeScore.stereo) {
+        lpt_set_mode(LPT_MODE_COVOX);
+    } else {
+        lpt_set_mode(LPT_MODE_STEREO_ON_1);
+    }
+}
 
 static void lpt_handle_unknown(LptBus current) {
     LptBus previous = previousBus;
     previousBus = current;
 
     LptBus changed = {
-        .raw = (uint8_t) (previous.raw ^ current.raw),
+        .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
     if (changed.data) {
-        // covox_set(current.data);
+        pcm_set_mono(current.data);
         modeScore.covox++;
     }
 
@@ -90,18 +265,26 @@ static void lpt_handle_unknown(LptBus current) {
         modeScore.cms += 8;
     }
 
+    const bool controlQuiet = !changed.init && !changed.selectIn && !changed.autoFeed;
+
     if (previous.autoFeed && !current.autoFeed) {
-        if (current.strobe || !current.strobe) {
-            modeScore.opl2 += 2;
-            modeScore.tnd += 1;
+        if (!changed.selectIn) {
+            modeScore.opl2 += current.strobe ? 4 : 2;
         }
+
+        modeScore.tnd += 1;
     }
 
     if ((current.init == 1) && (current.selectIn == 0)) {
         modeScore.dss += 4;
     }
 
-    // lpt_update_mode();
+    if (controlQuiet && changed.strobe) {
+        pcm_set_stereo_on_1(current);
+        modeScore.stereo += 3;
+    }
+
+    lpt_update_mode();
 }
 
 static void lpt_handle_covox(const LptBus current) {
@@ -109,11 +292,24 @@ static void lpt_handle_covox(const LptBus current) {
     previousBus = current;
 
     const LptBus changed = {
-        .raw = (uint8_t) (previous.raw ^ current.raw),
+        .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
     if (changed.data) {
-        // covox_set(current.data);
+        pcm_set_mono(current.data);
+    }
+}
+
+static void lpt_handle_stereo_on_1(const LptBus current) {
+    const LptBus previous = previousBus;
+    previousBus = current;
+
+    const LptBus changed = {
+        .raw = (uint16_t) (previous.raw ^ current.raw),
+    };
+
+    if (changed.data || changed.strobe) {
+        pcm_set_stereo_on_1(current);
     }
 }
 
@@ -176,19 +372,28 @@ static void lpt_handle_opl2(LptBus current) {
     }
 
     if (current.strobe) {
-        // opl2_write_data(current.data);
+        opl_queue_write(oplLatchedAddress, current.data);
     } else {
-        // opl2_write_address(current.data);
+        oplLatchedAddress = current.data;
     }
 }
 
 static void lpt_set_mode(const LptMode mode) {
     currentMode = mode;
+    requestedCoreMode = mode;
+    modeScore = (ModeScore) {0};
+    modeEvents = 0;
+    __sev();
 
     switch (mode) {
         case LPT_MODE_COVOX:
             lptHandler = lpt_handle_covox;
             // audio_set_backend(AUDIO_BACKEND_COVOX);
+            break;
+
+        case LPT_MODE_STEREO_ON_1:
+            lptHandler = lpt_handle_stereo_on_1;
+            // audio_set_backend(AUDIO_BACKEND_STEREO_ON_1);
             break;
 
         case LPT_MODE_DSS:
@@ -241,6 +446,18 @@ int main() {
 
 
     pwm_init(audio_pwm_slice, &config, true);
+    audio_output_8bit(128, 128);
 
-    multicore_launch_core1(sound_core);
+    multicore_reset_core1();
+    lpt_set_mode(LPT_MODE_UNKNOWN);
+
+    PIO pio = pio0;
+    uint sm = pio_claim_unused_sm(pio, true);
+    uint offset = pio_add_program(pio, &lpt_bus_program);
+    lpt_bus_program_init(pio, sm, offset);
+
+    while (true) {
+        core1_apply_mode(requestedCoreMode);
+        tight_loop_contents();
+    }
 }
