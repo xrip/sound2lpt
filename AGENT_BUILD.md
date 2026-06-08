@@ -21,14 +21,13 @@ $env:PATH = 'C:\Users\xr1p\AppData\Local\Programs\CLion\bin\mingw\bin;' + $env:P
 ## Build
 
 ```powershell
-$env:PICO_SDK_PATH = 'F:/pico-sdk'
-$env:PICOTOOL_FETCH_FROM_GIT_PATH = 'c:\temp\'
-$env:PATH = 'C:\Users\xr1p\AppData\Local\Programs\CLion\bin\mingw\bin;' + $env:PATH
+.\build.ps1
+```
 
-& 'C:\Users\xr1p\AppData\Local\Programs\CLion\bin\cmake\win\x64\bin\cmake.exe' `
-  --build C:\Users\xr1p\CLionProjects\sound2lpt\cmake-build-rp2040 `
-  --target sound2lpt `
-  -j 14
+Equivalent expanded command:
+
+```powershell
+$env:PICO_SDK_PATH='F:/pico-sdk'; $env:PICOTOOL_FETCH_FROM_GIT_PATH='c:\temp\'; $env:PATH='C:\Users\xr1p\AppData\Local\Programs\CLion\bin\mingw\bin;' + $env:PATH; & 'C:\Users\xr1p\AppData\Local\Programs\CLion\bin\cmake\win\x64\bin\cmake.exe' --build C:\Users\xr1p\CLionProjects\sound2lpt\cmake-build-rp2040 --target sound2lpt -j 14
 ```
 
 ## Notes

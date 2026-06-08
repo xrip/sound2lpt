@@ -16,6 +16,12 @@ This is a Raspberry Pi Pico/RP2040 firmware project for LPT audio adapters.
 
 Use the CLion RP2040 build profile. See `AGENT_BUILD.md` for the exact agent-safe commands.
 
+Preferred build command:
+
+```powershell
+.\build.ps1
+```
+
 Configure:
 
 ```powershell
