@@ -36,6 +36,8 @@ add_executable(${PROJECT_NAME}
 
         src/tandy/tandy.c
         src/cms/cms.c
+        src/covox/covox.c
+        src/dss/dss.c
         opl/emu8950.c
         opl/tll_table_flash.c
         opl/slot_render.cpp

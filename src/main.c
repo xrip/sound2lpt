@@ -15,6 +15,8 @@
 #include "config.h"
 #include "tandy/tandy.h"
 #include "cms/cms.h"
+#include "covox/covox.h"
+#include "dss/dss.h"
 
 #define AUDIO_LEFT_PIN 14
 #define AUDIO_RIGHT_PIN 15
@@ -23,11 +25,7 @@
 #define OPL_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define TANDY_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define CMS_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
-#define DSS_SAMPLE_RATE 7000u
 #define MODE_FALLBACK_US 500000u
-
-#define DSS_BUFFER_SIZE 16u
-#define DSS_BUFFER_MASK (DSS_BUFFER_SIZE - 1u)
 
 typedef enum {
     LPT_MODE_UNKNOWN,
@@ -57,9 +55,6 @@ static uint32_t detectorEventCount;
 static volatile uint32_t lastModeActivityAtUs;
 static volatile bool audioCoreStopRequested;
 static volatile bool audioCoreStopped = true;
-static volatile uint32_t dssBufferWriteIndex;
-static volatile uint32_t dssBufferReadIndex;
-static uint8_t dssBuffer[DSS_BUFFER_SIZE];
 static bool sawOplAddress;
 static bool sawOplData;
 static bool sawFirstCmsChip;
@@ -72,6 +67,8 @@ static LptMode activeAudioCoreMode = LPT_MODE_UNKNOWN;
 static bool audioCoreRunning;
 static Tandy *tandyChip;
 static Cms *cmsChip;
+static Covox *covoxChip;
+static Dss *dssChip;
 
 static void lpt_set_mode(LptMode mode);
 
@@ -96,20 +93,15 @@ static inline void audio_output(const uint16_t left_sample, const uint16_t right
     pwm_set_chan_level(audio_pwm_slice, pwm_channel_right, right_sample);
 }
 
-static inline void audio_output_left_8bit(const uint8_t sample) {
-    pwm_set_chan_level(audio_pwm_slice, pwm_channel_left, (uint16_t) sample << 3);
+static inline void audio_output_8bit(const uint8_t left_sample, const uint8_t right_sample) {
+    audio_output((uint16_t) left_sample << 3, (uint16_t) right_sample << 3);
 }
 
-static inline void audio_output_right_8bit(const uint8_t sample) {
-    pwm_set_chan_level(audio_pwm_slice, pwm_channel_right, (uint16_t) sample << 3);
-}
+static inline void covox_flush(void) {
+    uint8_t levels[2];
 
-static inline void audio_output_stereo_on_1(const LptBus current) {
-    if (current.strobe) {
-        audio_output_right_8bit(current.data);
-    } else {
-        audio_output_left_8bit(current.data);
-    }
+    covox_sample(covoxChip, levels);
+    audio_output_8bit(levels[0], levels[1]);
 }
 
 static inline void audio_output_16bit(const int16_t left_sample, const int16_t right_sample) {
@@ -143,47 +135,16 @@ static void dss_status_disable(void) {
 }
 
 static void dss_status_update(void) {
-    const bool full = (dssBufferWriteIndex - dssBufferReadIndex) >= DSS_BUFFER_SIZE;
+    const bool full = dss_full(dssChip);
 
     dss_status_set_pin(DSS_BUSY_PIN, full);
     dss_status_set_pin(DSS_ACK_PIN, full);
 }
 
-static bool dss_buffer_write(const uint8_t sample) {
-    const uint32_t head = dssBufferWriteIndex;
-    const uint32_t tail = dssBufferReadIndex;
-
-    if ((head - tail) >= DSS_BUFFER_SIZE) {
-        dss_status_update();
-        return false;
-    }
-
-    dssBuffer[head & DSS_BUFFER_MASK] = sample;
-    __dmb();
-    dssBufferWriteIndex = head + 1;
+static void dss_push(const uint8_t data) {
+    dss_write(dssChip, data);
     dss_status_update();
     __sev();
-
-    return true;
-}
-
-static bool dss_buffer_read(uint8_t *sample) {
-    const uint32_t tail = dssBufferReadIndex;
-
-    if (tail == dssBufferWriteIndex) {
-        return false;
-    }
-
-    *sample = dssBuffer[tail & DSS_BUFFER_MASK];
-    dssBufferReadIndex = tail + 1;
-    dss_status_update();
-
-    return true;
-}
-
-static void dss_buffer_clear(void) {
-    dssBufferReadIndex = dssBufferWriteIndex;
-    dss_status_update();
 }
 
 [[noreturn]] void opl2_core() {
@@ -261,20 +222,18 @@ static void dss_buffer_clear(void) {
 [[noreturn]] void dss_core() {
     audioCoreStopped = false;
 
-    uint8_t sample = 128;
     uint64_t nextSampleAt = time_us_64();
     uint32_t samplePeriodAccumulator = 0;
 
     while (true) {
         if (audioCoreStopRequested) {
-            dss_buffer_clear();
             audioCoreStopped = true;
             while (true) {
                 __wfe();
             }
         }
 
-        if (dssBufferReadIndex == dssBufferWriteIndex) {
+        if (dss_empty(dssChip)) {
             __wfe();
             nextSampleAt = time_us_64();
             samplePeriodAccumulator = 0;
@@ -284,9 +243,10 @@ static void dss_buffer_clear(void) {
         busy_wait_until(from_us_since_boot(nextSampleAt));
         nextSampleAt += audio_sample_period_us(DSS_SAMPLE_RATE, &samplePeriodAccumulator);
 
-        (void)dss_buffer_read(&sample);
-        audio_output_left_8bit(sample);
-        audio_output_right_8bit(sample);
+        uint8_t sample;
+        dss_sample(dssChip, &sample);
+        audio_output_8bit(sample, sample);
+        dss_status_update();
     }
 }
 
@@ -320,7 +280,7 @@ static void apply_audio_core_mode(const LptMode mode) {
     activeAudioCoreMode = mode;
 
     if (previousMode == LPT_MODE_DSS && mode != LPT_MODE_DSS) {
-        dss_buffer_clear();
+        dss_reset(dssChip);
         dss_status_disable();
     }
 
@@ -391,7 +351,7 @@ static bool handle_control_port_activity(const LptBus previous, const LptBus cur
     const bool selectInWrite = previous.selectIn && !current.selectIn;
 
     if (current.init && selectInWrite) {
-        dss_buffer_write(current.data);
+        dss_push(current.data);
         modeScores.dss += 12;
         mark_mode_activity();
         lpt_set_mode(LPT_MODE_DSS);
@@ -451,7 +411,8 @@ static void lpt_handle_unknown(LptBus current) {
     const bool controlQuiet = !changed.init && !changed.selectIn && !changed.autoFeed;
 
     if (controlQuiet && changed.strobe) {
-        audio_output_stereo_on_1(current);
+        covox_write_channel(covoxChip, current.data, current.strobe);
+        covox_flush();
         modeScores.stereo += 12;
         mark_mode_activity();
         lpt_set_mode(LPT_MODE_STEREO_ON_1);
@@ -459,8 +420,8 @@ static void lpt_handle_unknown(LptBus current) {
     }
 
     if (changed.data) {
-        audio_output_left_8bit(current.data);
-        audio_output_right_8bit(current.data);
+        covox_write_mono(covoxChip, current.data);
+        covox_flush();
         modeScores.covox++;
         mark_mode_activity();
     }
@@ -482,14 +443,15 @@ static void lpt_handle_covox(const LptBus current) {
 
     if (changed.strobe) {
         lpt_set_mode(LPT_MODE_STEREO_ON_1);
-        audio_output_stereo_on_1(current);
+        covox_write_channel(covoxChip, current.data, current.strobe);
+        covox_flush();
         mark_mode_activity();
         return;
     }
 
     if (changed.data) {
-        audio_output_left_8bit(current.data);
-        audio_output_right_8bit(current.data);
+        covox_write_mono(covoxChip, current.data);
+        covox_flush();
         mark_mode_activity();
     }
 }
@@ -507,7 +469,8 @@ static void lpt_handle_stereo_on_1(const LptBus current) {
     }
 
     if (changed.data || changed.strobe) {
-        audio_output_stereo_on_1(current);
+        covox_write_channel(covoxChip, current.data, current.strobe);
+        covox_flush();
         mark_mode_activity();
         return;
     }
@@ -520,7 +483,7 @@ static void lpt_handle_dss(LptBus current) {
     bool selectInFall = previous.selectIn && !current.selectIn;
 
     if (selectInFall) {
-        dss_buffer_write(current.data);
+        dss_push(current.data);
         mark_mode_activity();
     }
 }
@@ -646,7 +609,6 @@ int main() {
     gpio_set_function(AUDIO_RIGHT_PIN, GPIO_FUNC_PWM);
     gpio_init(DSS_BUSY_PIN);
     gpio_init(DSS_ACK_PIN);
-    dss_status_disable();
 
     audio_pwm_slice = pwm_gpio_to_slice_num(AUDIO_LEFT_PIN);
     pwm_channel_left = pwm_gpio_to_channel(AUDIO_LEFT_PIN);
@@ -657,8 +619,11 @@ int main() {
     pwm_config_set_wrap(&config, 2047);
 
     pwm_init(audio_pwm_slice, &config, true);
-    audio_output_left_8bit(128);
-    audio_output_right_8bit(128);
+
+    covoxChip = covox_create();
+    dssChip = dss_create();
+    dss_status_disable();
+    covox_flush();
 
     tandyChip = tandy_create(TANDY_SAMPLE_RATE);
     cmsChip = cms_create(CMS_SAMPLE_RATE);
