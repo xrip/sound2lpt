@@ -46,7 +46,6 @@ struct Cms {
 
     uint8_t noiseType[CMS_CHIPS][CMS_NOISES];
     uint16_t noiseShiftRegister[CMS_CHIPS][CMS_NOISES];
-    uint16_t noiseFrequency[CMS_CHIPS][CMS_NOISES];
     int noiseCounter[CMS_CHIPS][CMS_NOISES];
 
     uint8_t latchedData;
@@ -75,15 +74,11 @@ void cms_sample(Cms *cms, int32_t output[2]) {
         }
 
         for (int noise = 0; noise < CMS_NOISES; noise++) {
-            if (cms->noiseType[chip][noise] < 3) {
-                cms->noiseFrequency[chip][noise] =
-                    cmsNoiseFrequencyTable[cms->noiseType[chip][noise]];
-            } else {
-                cms->noiseFrequency[chip][noise] =
-                    cms->voiceFrequency[chip][noise ? 3 : 0];
-            }
+            const uint16_t noiseFrequency = cms->noiseType[chip][noise] < 3
+                ? cmsNoiseFrequencyTable[cms->noiseType[chip][noise]]
+                : cms->voiceFrequency[chip][noise ? 3 : 0];
 
-            cms->noiseCounter[chip][noise] += cms->noiseFrequency[chip][noise];
+            cms->noiseCounter[chip][noise] += noiseFrequency;
 
             while (cms->noiseCounter[chip][noise] >= cms->sampleRate) {
                 cms->noiseCounter[chip][noise] -= cms->sampleRate;
@@ -96,13 +91,14 @@ void cms_sample(Cms *cms, int32_t output[2]) {
         }
 
         for (int voice = 0; voice < CMS_VOICES; voice++) {
+            const uint8_t voiceMask = 1u << voice;
             const int16_t volumeLeft =
                 cmsVolumeTable[cms->voiceVolume[chip][voice][0]];
 
             const int16_t volumeRight =
                 cmsVolumeTable[cms->voiceVolume[chip][voice][1]];
 
-            if (cms->registers[chip][0x14] & (1 << voice)) {
+            if (cms->registers[chip][0x14] & voiceMask) {
                 if (cms->voiceState[chip][voice]) {
                     output[0] += volumeLeft;
                     output[1] += volumeRight;
@@ -116,8 +112,8 @@ void cms_sample(Cms *cms, int32_t output[2]) {
                 }
             }
 
-            if (cms->registers[chip][0x15] & (1 << voice)) {
-                const int noise = voice / 3;
+            if (cms->registers[chip][0x15] & voiceMask) {
+                const int noise = voice >= 3;
 
                 if (cms->noiseShiftRegister[chip][noise] & 1) {
                     output[0] += volumeLeft;
