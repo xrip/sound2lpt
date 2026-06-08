@@ -61,8 +61,19 @@ void OPL_Pico_simple(int32_t *buffer, uint32_t nsamples) {
 
 int OPL_Pico_Init(unsigned int port_base)
 {
+    OPL_Pico_Shutdown();
     emu8950_opl = OPL_new(3579552, PICO_SOUND_SAMPLE_FREQ); // todo check rate
     return 1;
+}
+
+void OPL_Pico_Shutdown(void)
+{
+    if (!emu8950_opl) {
+        return;
+    }
+
+    OPL_delete(emu8950_opl);
+    emu8950_opl = NULL;
 }
 
 unsigned int OPL_Pico_PortRead(opl_port_t port)
