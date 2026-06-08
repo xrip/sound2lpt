@@ -1,0 +1,101 @@
+.program lpt_bus
+
+.define public INPUT_PINS_BASE 0
+; in_base = GPIO0
+; GPIO0..GPIO7  = D0..D7
+; GPIO8         = Strobe / A0
+; GPIO9         = Init
+; GPIO10        = SelectIn
+; GPIO11        = AutoFeed
+
+.wrap_target
+loop:
+    mov isr, null
+    in pins, 12           ; прочитать D0-D7 + 4 control lines
+    mov x, isr
+
+    jmp x!=y bus_changed  ; состояние шины изменилось
+    jmp loop
+
+bus_changed:
+    mov y, x
+    push block
+.wrap
+
+% c-sdk {
+#define LPT_BUS_MASK 0x0fffu
+
+
+typedef union {
+    uint16_t raw;
+    struct {
+        uint16_t data     : 8;
+        uint16_t strobe   : 1;
+        uint16_t init     : 1;
+        uint16_t selectIn : 1;
+        uint16_t autoFeed : 1;
+        uint16_t unused   : 4;
+    };
+
+} LptBus;
+
+static volatile LptBus previousBus;
+
+typedef void (*LptHandler)(LptBus bus);
+static void lpt_handle_ignore(const LptBus bus) { (void)bus; }
+static LptHandler lptHandler = lpt_handle_ignore;
+
+
+static PIO lpt_PIO;
+static uint lpt_SM;
+static uint lpt_IRQ;
+
+static inline LptBus lpt_bus_from_raw(const uint32_t data) {
+    return (LptBus) {
+        .raw = (uint16_t)(data & LPT_BUS_MASK),
+    };
+}
+
+static void lpt_bus_irq_handler(void) {
+    while (!pio_sm_is_rx_fifo_empty(lpt_PIO, lpt_SM)) {
+        LptBus bus = lpt_bus_from_raw(pio_sm_get(lpt_PIO, lpt_SM));
+        lptHandler(bus);
+    }
+}
+
+void lpt_bus_program_init(const PIO pio, const uint sm, const uint offset)
+{
+    lpt_PIO = pio;
+    lpt_SM = sm;
+    lpt_IRQ = pio_get_index(pio) == 0 ? PIO0_IRQ_0 : PIO1_IRQ_0;
+
+    pio_sm_config cfg = lpt_bus_program_get_default_config(offset);
+
+    // shift_left: after "mov isr, null; in pins, 12" GPIO0..GPIO11 are in low 12 bits.
+    sm_config_set_in_shift(&cfg, false, false, 32);          // сдвиг влево, без autopush
+    sm_config_set_in_pins(&cfg, lpt_bus_INPUT_PINS_BASE);    // base = GPIO 0
+
+    // Инициализация GPIO для управления через PIO
+    for (int i = 0; i < 12; i++) {
+        pio_gpio_init(pio, lpt_bus_INPUT_PINS_BASE + i);
+    }
+
+    // Установка направлений пинов
+    pio_sm_set_consecutive_pindirs(
+        pio,
+        sm,
+        lpt_bus_INPUT_PINS_BASE,
+        12,
+        false
+    );
+
+    pio_sm_init(pio, sm, offset, &cfg);
+    pio_sm_clear_fifos(pio, sm);
+
+    pio_set_irq0_source_enabled(pio, pis_sm0_rx_fifo_not_empty + sm, true);
+    irq_set_exclusive_handler(lpt_IRQ, lpt_bus_irq_handler);
+    irq_set_enabled(lpt_IRQ, true);
+
+    pio_sm_set_enabled(pio, sm, true);
+}
+%}
