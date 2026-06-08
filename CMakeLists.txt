@@ -21,11 +21,11 @@ SET(BUILD_NAME "${PROJECT_NAME}")
 pico_sdk_init()
 
 add_compile_options(
-  -flto
-  -fwhole-program
-  -ffunction-sections
-  -fdata-sections
-  -Ofast
+        -flto
+        -fwhole-program
+        -ffunction-sections
+        -fdata-sections
+        -Ofast
 )
 
 
@@ -45,13 +45,13 @@ add_executable(${PROJECT_NAME}
         opl/opl_pico.c
 )
 
-option(SOUND2LPT_GENERATE_PIO_HEADER "Regenerate src/lpt.pio.h from src/lpt.pio" OFF)
-if(SOUND2LPT_GENERATE_PIO_HEADER)
-        pico_generate_pio_header(${PROJECT_NAME}
-                ${CMAKE_CURRENT_SOURCE_DIR}/src/lpt.pio
-                OUTPUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/
-        )
-endif()
+pico_define_boot_stage2(slower_boot2 ${PICO_DEFAULT_BOOT_STAGE2_FILE})
+target_compile_definitions(slower_boot2 PRIVATE PICO_FLASH_SPI_CLKDIV=4)
+
+pico_generate_pio_header(${PROJECT_NAME}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lpt.pio
+        OUTPUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/
+)
 
 target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
@@ -111,8 +111,6 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
         PICO_GIT_COMMIT="${GIT_COMMIT_HASH}"
 
 
-
-
         PICO_FLASH_SIZE_BYTES=16777216
         PICO_PRINTF_ALWAYS_INCLUDED=0
         PICO_PANIC_FUNCTION=0
@@ -130,7 +128,7 @@ target_link_options(${PROJECT_NAME} PRIVATE
         --print-memory-usage
         --data-sections
         --function-sections
-#        -fanalyzer # try to find bugs
+        #        -fanalyzer # try to find bugs
         -Wl,--wrap=atexit,--wrap=abort,--strip-all,--gc-sections # size optimizations
 )
 
