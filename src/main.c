@@ -239,21 +239,28 @@ static void apply_audio_core_mode(const LptMode mode) {
         dss_status_disable();
     }
 
-    if (mode == LPT_MODE_OPL2LPT) {
-        multicore_launch_core1(opl2_core);
-        audioCoreRunning = true;
-    } else if (mode == LPT_MODE_DSS) {
-        multicore_launch_core1(dss_core);
-        audioCoreRunning = true;
-    } else if (mode == LPT_MODE_TANDY2LPT) {
-        multicore_launch_core1(tandy_core);
-        audioCoreRunning = true;
-    } else if (mode == LPT_MODE_CMS2LPT) {
-        multicore_launch_core1(cms_core);
+    void (*core_fn)(void) = NULL;
+
+    switch (mode) {
+        case LPT_MODE_OPL2LPT:   core_fn = opl2_core;  break;
+        case LPT_MODE_DSS:       core_fn = dss_core;   break;
+        case LPT_MODE_TANDY2LPT: core_fn = tandy_core; break;
+        case LPT_MODE_CMS2LPT:   core_fn = cms_core;   break;
+        default: break; // COVOX / STEREO_ON_1 / UNKNOWN play straight from the IRQ, no core 1
+    }
+
+    if (core_fn) {
+        multicore_launch_core1(core_fn);
         audioCoreRunning = true;
     }
 }
 
+// Picks a mode once one protocol has gathered enough evidence. Order matters: the
+// most specific / least ambiguous protocols win first, so a card that strobes several
+// control lines is not mistaken for one that strobes a subset. A lock threshold is
+// roughly "one unambiguous write" (digital cards score in big steps) or a sustained
+// run of weaker hints (Tandy scores +1 per write). After enough quiet events with no
+// register traffic we settle on a plain data-port DAC (Covox or Stereo-on-1).
 static void update_detected_mode(void) {
     detectorEventCount++;
 
@@ -293,10 +300,17 @@ static void update_detected_mode(void) {
     }
 }
 
+// Scores the register-style protocols by watching which control line latches data.
+// Each digital card strobes a different line, so the strobed line plus a couple of
+// state flags is enough to tell them apart. See SOUND2LPT.md for the line mapping.
+// Returns true when this edge belonged to a control-port write (data-port DACs such
+// as Covox fall through to their own handlers).
 static bool handle_control_port_activity(const LptBus previous, const LptBus current, const LptBus changed) {
-    const bool autoFeedWrite = previous.autoFeed && !current.autoFeed;
-    const bool selectInWrite = previous.selectIn && !current.selectIn;
+    const bool autoFeedWrite = previous.autoFeed && !current.autoFeed; // -AUTOFEED falling = latch
+    const bool selectInWrite = previous.selectIn && !current.selectIn; // -SELECT-IN falling = latch
 
+    // Disney Sound Source: latches on -SELECT-IN while INIT is held high. Unambiguous,
+    // so feed the byte and lock immediately instead of accumulating a score.
     if (current.init && selectInWrite) {
         dss_push(current.data);
         modeScores.dss += 12;
@@ -305,16 +319,22 @@ static bool handle_control_port_activity(const LptBus previous, const LptBus cur
         return true;
     }
 
+    // A bare -SELECT-IN latch (INIT low) is how CMS addresses its second SAA1099.
     if (selectInWrite) {
         sawSecondCmsChip = true;
         mark_mode_activity();
     }
 
     if (autoFeedWrite) {
+        // CMS drives both -AUTOFEED and -SELECT-IN; once we have seen the second chip
+        // (or both lines move together this edge), an -AUTOFEED latch is the first chip.
         if (sawSecondCmsChip || changed.selectIn) {
             sawFirstCmsChip = true;
             mark_mode_activity();
         } else {
+            // -AUTOFEED-only latch: OPL2LPT vs Tandy. STROBE/A0 separates the OPL2
+            // address phase from its data phase; seeing both phases means OPL2, while
+            // a single-phase stream of writes is the Tandy PSG.
             if (current.strobe) {
                 sawOplData = true;
             } else {
@@ -331,6 +351,7 @@ static bool handle_control_port_activity(const LptBus previous, const LptBus cur
         }
     }
 
+    // Both SAA1099 chips addressed -> it is really a CMS card.
     if (sawFirstCmsChip && sawSecondCmsChip) {
         modeScores.cms += 8;
     }
