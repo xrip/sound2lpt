@@ -26,14 +26,8 @@
 #define TANDY_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define CMS_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define MODE_FALLBACK_US 500000u
-// Locked OPL2/Tandy/CMS re-arm detection only after this much port silence. Long
-// enough to ride out quiet passages in a game's music, short enough to pick up the
-// next card once the current program exits. Tune here if a game with long silences
-// gets dropped mid-session.
-#define MODE_RELOCK_US 5000000u
 
 typedef enum {
-    LPT_MODE_UNKNOWN,
     LPT_MODE_COVOX,
     LPT_MODE_STEREO_ON_1,
     LPT_MODE_DSS,
@@ -42,36 +36,25 @@ typedef enum {
     LPT_MODE_CMS2LPT,
 } LptMode;
 
-typedef struct {
-    int covox;
-    int stereo;
-    int dss;
-    int opl2;
-    int cms;
-    int tandy;
-} ModeScore;
-
-static volatile LptMode currentLptMode = LPT_MODE_UNKNOWN;
-static volatile LptMode requestedAudioMode = LPT_MODE_UNKNOWN;
-static ModeScore modeScores;
+static volatile LptMode currentLptMode = LPT_MODE_COVOX;
+static volatile LptMode requestedAudioMode = LPT_MODE_COVOX;
 
 static uint16_t oplLatchedAddress;
-static uint32_t detectorEventCount;
 static volatile uint32_t lastModeActivityAtUs;
-static bool sawOplAddress;
-static bool sawOplData;
-static bool sawFirstCmsChip;
-static bool sawSecondCmsChip;
 
 static uint audio_pwm_slice;
 static uint pwm_channel_left;
 static uint pwm_channel_right;
-static LptMode activeAudioCoreMode = LPT_MODE_UNKNOWN;
+static LptMode activeAudioCoreMode = LPT_MODE_COVOX;
 static bool audioCoreRunning;
 static Tandy *tandyChip;
 static Cms *cmsChip;
 static Covox *covoxChip;
 static Dss *dssChip;
+
+// The IRQ runs lpt_dispatch, which filters the host command sequence before handing
+// the event to the current mode handler kept here. lpt_set_mode swaps modeHandler.
+static LptHandler modeHandler = lpt_handle_ignore;
 
 static void lpt_set_mode(LptMode mode);
 
@@ -251,155 +234,13 @@ static void apply_audio_core_mode(const LptMode mode) {
         case LPT_MODE_DSS:       core_fn = dss_core;   break;
         case LPT_MODE_TANDY2LPT: core_fn = tandy_core; break;
         case LPT_MODE_CMS2LPT:   core_fn = cms_core;   break;
-        default: break; // COVOX / STEREO_ON_1 / UNKNOWN play straight from the IRQ, no core 1
+        default: break; // COVOX / STEREO_ON_1 play straight from the IRQ, no core 1
     }
 
     if (core_fn) {
         multicore_launch_core1(core_fn);
         audioCoreRunning = true;
     }
-}
-
-// Picks a mode once one protocol has gathered enough evidence. Order matters: the
-// most specific / least ambiguous protocols win first, so a card that strobes several
-// control lines is not mistaken for one that strobes a subset. A lock threshold is
-// roughly "one unambiguous write" (digital cards score in big steps) or a sustained
-// run of weaker hints (Tandy scores +1 per write). After enough quiet events with no
-// register traffic we settle on a plain data-port DAC (Covox or Stereo-on-1).
-static void update_detected_mode(void) {
-    detectorEventCount++;
-
-    if (modeScores.dss >= 12) {
-        lpt_set_mode(LPT_MODE_DSS);
-        return;
-    }
-
-    if (modeScores.cms >= 16) {
-        lpt_set_mode(LPT_MODE_CMS2LPT);
-        return;
-    }
-
-    if (modeScores.opl2 >= 12) {
-        lpt_set_mode(LPT_MODE_OPL2LPT);
-        return;
-    }
-
-    if (modeScores.tandy >= 16) {
-        lpt_set_mode(LPT_MODE_TANDY2LPT);
-        return;
-    }
-
-    if (modeScores.stereo >= 12) {
-        lpt_set_mode(LPT_MODE_STEREO_ON_1);
-        return;
-    }
-
-    if (detectorEventCount < 32) {
-        return;
-    }
-
-    if (modeScores.covox >= modeScores.stereo) {
-        lpt_set_mode(LPT_MODE_COVOX);
-    } else {
-        lpt_set_mode(LPT_MODE_STEREO_ON_1);
-    }
-}
-
-// Scores the register-style protocols by watching which control line latches data.
-// Each digital card strobes a different line, so the strobed line plus a couple of
-// state flags is enough to tell them apart. See SOUND2LPT.md for the line mapping.
-// Returns true when this edge belonged to a control-port write (data-port DACs such
-// as Covox fall through to their own handlers).
-static bool handle_control_port_activity(const LptBus previous, const LptBus current, const LptBus changed) {
-    const bool autoFeedWrite = previous.autoFeed && !current.autoFeed; // -AUTOFEED falling = latch
-    const bool selectInWrite = previous.selectIn && !current.selectIn; // -SELECT-IN falling = latch
-
-    // Disney Sound Source: latches on -SELECT-IN while INIT is held high. Unambiguous,
-    // so feed the byte and lock immediately instead of accumulating a score.
-    if (current.init && selectInWrite) {
-        dss_push(current.data);
-        modeScores.dss += 12;
-        mark_mode_activity();
-        lpt_set_mode(LPT_MODE_DSS);
-        return true;
-    }
-
-    // A bare -SELECT-IN latch (INIT low) is how CMS addresses its second SAA1099.
-    if (selectInWrite) {
-        sawSecondCmsChip = true;
-        mark_mode_activity();
-    }
-
-    if (autoFeedWrite) {
-        // CMS drives both -AUTOFEED and -SELECT-IN; once we have seen the second chip
-        // (or both lines move together this edge), an -AUTOFEED latch is the first chip.
-        if (sawSecondCmsChip || changed.selectIn) {
-            sawFirstCmsChip = true;
-            mark_mode_activity();
-        } else {
-            // -AUTOFEED-only latch: OPL2LPT vs Tandy. STROBE/A0 separates the OPL2
-            // address phase from its data phase; seeing both phases means OPL2, while
-            // a single-phase stream of writes is the Tandy PSG.
-            if (current.strobe) {
-                sawOplData = true;
-            } else {
-                sawOplAddress = true;
-            }
-
-            if (sawOplAddress && sawOplData) {
-                modeScores.opl2 += 8;
-            } else {
-                modeScores.tandy += 1;
-            }
-
-            mark_mode_activity();
-        }
-    }
-
-    // Both SAA1099 chips addressed -> it is really a CMS card.
-    if (sawFirstCmsChip && sawSecondCmsChip) {
-        modeScores.cms += 8;
-    }
-
-    if (!autoFeedWrite && !selectInWrite) {
-        return false;
-    }
-
-    update_detected_mode();
-    return true;
-}
-
-static void lpt_handle_unknown(LptBus current) {
-    LptBus previous = previousBus;
-    previousBus = current;
-
-    LptBus changed = {
-        .raw = (uint16_t) (previous.raw ^ current.raw),
-    };
-
-    if (handle_control_port_activity(previous, current, changed)) {
-        return;
-    }
-
-    const bool controlQuiet = !changed.init && !changed.selectIn && !changed.autoFeed;
-
-    if (controlQuiet && changed.strobe) {
-        covox_write_channel(covoxChip, current.data, current.strobe);
-        covox_flush();
-        modeScores.stereo += 12;
-        mark_mode_activity();
-        lpt_set_mode(LPT_MODE_STEREO_ON_1);
-        return;
-    }
-
-    if (changed.data) {
-        covox_write_mono(covoxChip, current.data);
-        covox_flush();
-        modeScores.covox++;
-        mark_mode_activity();
-    }
-
-    update_detected_mode();
 }
 
 static void lpt_handle_covox(const LptBus current) {
@@ -410,11 +251,16 @@ static void lpt_handle_covox(const LptBus current) {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
-    if (handle_control_port_activity(previous, current, changed)) {
+    // Disney Sound Source: INIT held high while -SELECT-IN latches a byte.
+    if (current.init && previous.selectIn && !current.selectIn) {
+        lpt_set_mode(LPT_MODE_DSS);
+        dss_push(current.data);
+        mark_mode_activity();
         return;
     }
 
-    if (changed.strobe) {
+    // Stereo-on-1: a STROBE toggle with the other control lines quiet selects L/R.
+    if (changed.strobe && !changed.init && !changed.selectIn && !changed.autoFeed) {
         lpt_set_mode(LPT_MODE_STEREO_ON_1);
         covox_write_channel(covoxChip, current.data, current.strobe);
         covox_flush();
@@ -422,6 +268,7 @@ static void lpt_handle_covox(const LptBus current) {
         return;
     }
 
+    // Plain mono Covox.
     if (changed.data) {
         covox_write_mono(covoxChip, current.data);
         covox_flush();
@@ -437,15 +284,10 @@ static void lpt_handle_stereo_on_1(const LptBus current) {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
-    if (handle_control_port_activity(previous, current, changed)) {
-        return;
-    }
-
     if (changed.data || changed.strobe) {
         covox_write_channel(covoxChip, current.data, current.strobe);
         covox_flush();
         mark_mode_activity();
-        return;
     }
 }
 
@@ -517,75 +359,106 @@ static void lpt_handle_opl2(LptBus current) {
 static void lpt_set_mode(const LptMode mode) {
     currentLptMode = mode;
     requestedAudioMode = mode;
-    modeScores = (ModeScore) {0};
-    detectorEventCount = 0;
-    sawOplAddress = false;
-    sawOplData = false;
-    sawFirstCmsChip = false;
-    sawSecondCmsChip = false;
     mark_mode_activity();
     __sev();
 
     switch (mode) {
-        case LPT_MODE_COVOX:
-            lptHandler = lpt_handle_covox;
-            break;
-
         case LPT_MODE_STEREO_ON_1:
-            lptHandler = lpt_handle_stereo_on_1;
+            modeHandler = lpt_handle_stereo_on_1;
             break;
 
         case LPT_MODE_DSS:
-            lptHandler = lpt_handle_dss;
+            modeHandler = lpt_handle_dss;
             dss_status_update();
             break;
 
         case LPT_MODE_OPL2LPT:
             OPL_Pico_Reset();
-            lptHandler = lpt_handle_opl2;
+            modeHandler = lpt_handle_opl2;
             break;
 
         case LPT_MODE_TANDY2LPT:
             tandy_reset(tandyChip);
-            lptHandler = lpt_handle_tandy;
+            modeHandler = lpt_handle_tandy;
             break;
 
         case LPT_MODE_CMS2LPT:
             cms_reset(cmsChip);
-            lptHandler = lpt_handle_cms;
+            modeHandler = lpt_handle_cms;
             break;
 
+        case LPT_MODE_COVOX:
         default:
-            // lpt_handle_unknown can re-enter lpt_set_mode from the IRQ, so make the
-            // handler the last write here: nothing after it can be clobbered if a write
-            // arrives mid-switch.
-            dss_status_disable();
-            lptHandler = lpt_handle_unknown;
+            // lpt_handle_covox can re-enter lpt_set_mode from the IRQ when it detects a
+            // DAC sibling, so keep modeHandler the last write: nothing after it to clobber.
+            modeHandler = lpt_handle_covox;
             break;
     }
 }
 
-static void lpt_update_idle_mode(void) {
-    const LptMode mode = currentLptMode;
-    const uint32_t idle = (uint32_t)(time_us_32() - lastModeActivityAtUs);
+// --- Host command channel -------------------------------------------------------
+// A host driver forces the device mode out of band by pulsing this signature on the
+// port: the all-low frame 0x000 (impossible during real sound traffic, which always
+// holds INIT high) then DEADBEEF and a mode byte, all on the data lines only (the
+// control nibble stays 0 after the preamble). Parsed above the mode handler, so it
+// works from any mode.
+//   mode byte = ASCII letter: 'C'=Covox/auto 'O'=OPL2 'T'=Tandy 'G'=Game Blaster (CMS).
+//   DSS and Stereo-on-1 are not commanded; they auto-detect from the Covox hub.
+static const uint16_t commandSignature[] = {0x000u, 0x0DEu, 0x0ADu, 0x0BEu, 0x0EFu};
 
-    // Speculative DAC guesses revert quickly to plain mono Covox.
-    if (mode == LPT_MODE_STEREO_ON_1 || mode == LPT_MODE_DSS) {
-        if (idle >= MODE_FALLBACK_US) {
-            lpt_set_mode(LPT_MODE_COVOX);
-        }
+static void lpt_apply_command(const uint8_t id) {
+    switch (id & 0xDFu) { // fold ASCII letter to upper case
+        case 'C': lpt_set_mode(LPT_MODE_COVOX);     break; // Covox / DAC auto-detect
+        case 'O': lpt_set_mode(LPT_MODE_OPL2LPT);   break;
+        case 'T': lpt_set_mode(LPT_MODE_TANDY2LPT); break;
+        case 'G': lpt_set_mode(LPT_MODE_CMS2LPT);   break; // Game Blaster (CMS)
+        default: break; // unrecognised / no argument: ignore
+    }
+}
+
+// Returns true when the event was swallowed as part of a command sequence.
+static bool lpt_consume_command(const LptBus bus) {
+    static uint8_t matched;
+
+    if (matched == sizeof commandSignature / sizeof commandSignature[0]) {
+        matched = 0;
+        lpt_apply_command((uint8_t) bus.data); // frame after the signature is the mode byte
+        return true;
+    }
+
+    if (bus.raw == commandSignature[matched]) {
+        matched++;
+        return true;
+    }
+
+    if (bus.raw == commandSignature[0]) { // a fresh all-low preamble restarts the match
+        matched = 1;
+        return true;
+    }
+
+    matched = 0;
+    return false;
+}
+
+static void lpt_dispatch(const LptBus bus) {
+    if (lpt_consume_command(bus)) {
         return;
     }
 
-    // Register/synth cards (OPL2, Tandy, CMS) hold chip state the program set up once,
-    // so they never re-detect while in use. But once locked there is no in-band way to
-    // notice a different card taking over (e.g. a Covox program after the synth game
-    // exits), so a long silence is our only cue: re-arm detection when the port has
-    // been quiet long enough that the program has clearly released it.
-    if (mode == LPT_MODE_OPL2LPT || mode == LPT_MODE_TANDY2LPT || mode == LPT_MODE_CMS2LPT) {
-        if (idle >= MODE_RELOCK_US) {
-            lpt_set_mode(LPT_MODE_UNKNOWN);
-        }
+    modeHandler(bus);
+}
+
+static void lpt_update_idle_mode(void) {
+    const LptMode mode = currentLptMode;
+
+    // The speculative DAC guesses (Stereo-on-1, DSS) revert to plain mono Covox after a
+    // gap. Synth modes are entered and left by host command, so they have no fallback.
+    if (mode != LPT_MODE_STEREO_ON_1 && mode != LPT_MODE_DSS) {
+        return;
+    }
+
+    if ((uint32_t)(time_us_32() - lastModeActivityAtUs) >= MODE_FALLBACK_US) {
+        lpt_set_mode(LPT_MODE_COVOX);
     }
 }
 
@@ -620,7 +493,8 @@ int main() {
     OPL_Pico_Init(0x388);
 
     multicore_reset_core1();
-    lpt_set_mode(LPT_MODE_UNKNOWN);
+    lpt_set_mode(LPT_MODE_COVOX);
+    lptHandler = lpt_dispatch;
 
     PIO pio = pio0;
     uint sm = pio_claim_unused_sm(pio, true);
