@@ -145,6 +145,31 @@ static inline void pcm_set_stereo_on_1(const LptBus current) {
     audio_output_8bit(pcmLeft, pcmRight);
 }
 
+static inline void stereo_begin_pair(const uint8_t sample) {
+    stereoFirstSample = sample;
+    stereoPairPending = true;
+}
+
+static bool stereo_complete_pair_if_ready(const LptBus current, const LptBus changed) {
+    if (!stereoPairPending || !changed.data) {
+        return false;
+    }
+
+    if (current.strobe) {
+        pcmLeft = current.data;
+        pcmRight = stereoFirstSample;
+    } else {
+        pcmLeft = stereoFirstSample;
+        pcmRight = current.data;
+    }
+
+    audio_output_8bit(pcmLeft, pcmRight);
+    stereoPairPending = false;
+    mark_mode_activity();
+
+    return true;
+}
+
 static void dss_status_set_pin(const uint pin, const bool high) {
     if (high) {
         gpio_set_dir(pin, GPIO_IN);
@@ -196,6 +221,10 @@ static bool dss_fifo_pop(uint8_t *sample) {
     dss_status_update();
 
     return true;
+}
+
+static inline bool dss_fifo_is_empty(void) {
+    return dssFifoTail == dssFifoHead;
 }
 
 static void dss_fifo_clear(void) {
@@ -285,6 +314,13 @@ static void opl_sample(int16_t *left, int16_t *right) {
             }
         }
 
+        if (dss_fifo_is_empty()) {
+            __wfe();
+            nextSampleAt = time_us_64();
+            samplePeriodAccumulator = 0;
+            continue;
+        }
+
         busy_wait_until(from_us_since_boot(nextSampleAt));
         nextSampleAt += audio_sample_period_us(DSS_SAMPLE_RATE, &samplePeriodAccumulator);
 
@@ -343,7 +379,6 @@ static void core1_apply_mode(const LptMode mode) {
     } else if (mode == LPT_MODE_DSS) {
         core1StopRequested = false;
         core1Stopped = false;
-        dss_fifo_clear();
         multicore_launch_core1(dss_core);
         core1Running = true;
     }
@@ -391,19 +426,35 @@ static void lpt_handle_unknown(LptBus current) {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
+    if (previous.selectIn && !current.selectIn) {
+        dss_fifo_push(current.data);
+        modeScore.dss += 12;
+        mark_mode_activity();
+        lpt_set_mode(LPT_MODE_DSS);
+        return;
+    }
+
+    const bool controlQuiet = !changed.init && !changed.selectIn && !changed.autoFeed;
+
+    if (controlQuiet && previous.strobe && !current.strobe) {
+        stereo_begin_pair(current.data);
+        modeScore.stereo += 12;
+        mark_mode_activity();
+        lpt_set_mode(LPT_MODE_STEREO_ON_1);
+        return;
+    }
+
+    if (controlQuiet && stereo_complete_pair_if_ready(current, changed)) {
+        modeScore.stereo += 4;
+        lpt_update_mode();
+        return;
+    }
+
     if (changed.data) {
         pcm_set_mono(current.data);
         modeScore.covox++;
         mark_mode_activity();
     }
-
-    if (previous.selectIn && !current.selectIn) {
-        dss_fifo_push(current.data);
-        modeScore.dss += 8;
-        mark_mode_activity();
-    }
-
-    const bool controlQuiet = !changed.init && !changed.selectIn && !changed.autoFeed;
 
     if (previous.autoFeed && !current.autoFeed) {
         if (!changed.selectIn) {
@@ -421,13 +472,6 @@ static void lpt_handle_unknown(LptBus current) {
         }
     }
 
-    if (controlQuiet && previous.strobe && !current.strobe) {
-        stereoFirstSample = current.data;
-        stereoPairPending = true;
-        modeScore.stereo += 4;
-        mark_mode_activity();
-    }
-
     lpt_update_mode();
 }
 
@@ -439,20 +483,27 @@ static void lpt_handle_covox(const LptBus current) {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
-    if (changed.data) {
-        pcm_set_mono(current.data);
-        mark_mode_activity();
-    }
-
-    if (previous.strobe && !current.strobe) {
-        stereoFirstSample = current.data;
-        stereoPairPending = true;
-        lpt_set_mode(LPT_MODE_STEREO_ON_1);
-    }
-
     if (previous.selectIn && !current.selectIn) {
         dss_fifo_push(current.data);
         lpt_set_mode(LPT_MODE_DSS);
+        return;
+    }
+
+    if (previous.strobe && !current.strobe) {
+        lpt_set_mode(LPT_MODE_STEREO_ON_1);
+        stereo_begin_pair(current.data);
+        mark_mode_activity();
+        return;
+    }
+
+    if (stereo_complete_pair_if_ready(current, changed)) {
+        lpt_set_mode(LPT_MODE_STEREO_ON_1);
+        return;
+    }
+
+    if (changed.data) {
+        pcm_set_mono(current.data);
+        mark_mode_activity();
     }
 }
 
@@ -471,24 +522,13 @@ static void lpt_handle_stereo_on_1(const LptBus current) {
     }
 
     if (previous.strobe && !current.strobe) {
-        stereoFirstSample = current.data;
-        stereoPairPending = true;
+        stereo_begin_pair(current.data);
         mark_mode_activity();
         return;
     }
 
-    if (stereoPairPending && changed.data) {
-        if (current.strobe) {
-            pcmLeft = current.data;
-            pcmRight = stereoFirstSample;
-        } else {
-            pcmLeft = stereoFirstSample;
-            pcmRight = current.data;
-        }
-
-        audio_output_8bit(pcmLeft, pcmRight);
-        stereoPairPending = false;
-        mark_mode_activity();
+    if (stereo_complete_pair_if_ready(current, changed)) {
+        return;
     }
 }
 
@@ -561,7 +601,9 @@ static void lpt_set_mode(const LptMode mode) {
     requestedCoreMode = mode;
     modeScore = (ModeScore) {0};
     modeEvents = 0;
-    stereoPairPending = false;
+    if (mode != LPT_MODE_STEREO_ON_1) {
+        stereoPairPending = false;
+    }
     sawOplAddress = false;
     sawOplData = false;
     mark_mode_activity();
