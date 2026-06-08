@@ -26,6 +26,11 @@
 #define TANDY_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define CMS_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define MODE_FALLBACK_US 500000u
+// Locked OPL2/Tandy/CMS re-arm detection only after this much port silence. Long
+// enough to ride out quiet passages in a game's music, short enough to pick up the
+// next card once the current program exits. Tune here if a game with long silences
+// gets dropped mid-session.
+#define MODE_RELOCK_US 5000000u
 
 typedef enum {
     LPT_MODE_UNKNOWN,
@@ -505,6 +510,8 @@ static void lpt_handle_opl2(LptBus current) {
     } else {
         oplLatchedAddress = current.data;
     }
+
+    mark_mode_activity();
 }
 
 static void lpt_set_mode(const LptMode mode) {
@@ -549,21 +556,36 @@ static void lpt_set_mode(const LptMode mode) {
             break;
 
         default:
-            lptHandler = lpt_handle_unknown;
+            // lpt_handle_unknown can re-enter lpt_set_mode from the IRQ, so make the
+            // handler the last write here: nothing after it can be clobbered if a write
+            // arrives mid-switch.
             dss_status_disable();
+            lptHandler = lpt_handle_unknown;
             break;
     }
 }
 
 static void lpt_update_idle_mode(void) {
     const LptMode mode = currentLptMode;
+    const uint32_t idle = (uint32_t)(time_us_32() - lastModeActivityAtUs);
 
-    if (mode != LPT_MODE_STEREO_ON_1 && mode != LPT_MODE_DSS) {
+    // Speculative DAC guesses revert quickly to plain mono Covox.
+    if (mode == LPT_MODE_STEREO_ON_1 || mode == LPT_MODE_DSS) {
+        if (idle >= MODE_FALLBACK_US) {
+            lpt_set_mode(LPT_MODE_COVOX);
+        }
         return;
     }
 
-    if ((uint32_t)(time_us_32() - lastModeActivityAtUs) >= MODE_FALLBACK_US) {
-        lpt_set_mode(LPT_MODE_COVOX);
+    // Register/synth cards (OPL2, Tandy, CMS) hold chip state the program set up once,
+    // so they never re-detect while in use. But once locked there is no in-band way to
+    // notice a different card taking over (e.g. a Covox program after the synth game
+    // exits), so a long silence is our only cue: re-arm detection when the port has
+    // been quiet long enough that the program has clearly released it.
+    if (mode == LPT_MODE_OPL2LPT || mode == LPT_MODE_TANDY2LPT || mode == LPT_MODE_CMS2LPT) {
+        if (idle >= MODE_RELOCK_US) {
+            lpt_set_mode(LPT_MODE_UNKNOWN);
+        }
     }
 }
 
