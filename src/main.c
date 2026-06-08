@@ -53,8 +53,6 @@ static ModeScore modeScores;
 static uint16_t oplLatchedAddress;
 static uint32_t detectorEventCount;
 static volatile uint32_t lastModeActivityAtUs;
-static volatile bool audioCoreStopRequested;
-static volatile bool audioCoreStopped = true;
 static bool sawOplAddress;
 static bool sawOplData;
 static bool sawFirstCmsChip;
@@ -148,19 +146,10 @@ static void dss_push(const uint8_t data) {
 }
 
 [[noreturn]] void opl2_core() {
-    audioCoreStopped = false;
-
     uint64_t nextSampleAt = time_us_64();
     uint32_t samplePeriodAccumulator = 0;
 
     while (true) {
-        if (audioCoreStopRequested) {
-            audioCoreStopped = true;
-            while (true) {
-                __wfe();
-            }
-        }
-
         busy_wait_until(from_us_since_boot(nextSampleAt));
         nextSampleAt += audio_sample_period_us(OPL_SAMPLE_RATE, &samplePeriodAccumulator);
 
@@ -172,19 +161,10 @@ static void dss_push(const uint8_t data) {
 }
 
 [[noreturn]] void tandy_core() {
-    audioCoreStopped = false;
-
     uint64_t nextSampleAt = time_us_64();
     uint32_t samplePeriodAccumulator = 0;
 
     while (true) {
-        if (audioCoreStopRequested) {
-            audioCoreStopped = true;
-            while (true) {
-                __wfe();
-            }
-        }
-
         busy_wait_until(from_us_since_boot(nextSampleAt));
         nextSampleAt += audio_sample_period_us(TANDY_SAMPLE_RATE, &samplePeriodAccumulator);
 
@@ -196,19 +176,10 @@ static void dss_push(const uint8_t data) {
 }
 
 [[noreturn]] void cms_core() {
-    audioCoreStopped = false;
-
     uint64_t nextSampleAt = time_us_64();
     uint32_t samplePeriodAccumulator = 0;
 
     while (true) {
-        if (audioCoreStopRequested) {
-            audioCoreStopped = true;
-            while (true) {
-                __wfe();
-            }
-        }
-
         busy_wait_until(from_us_since_boot(nextSampleAt));
         nextSampleAt += audio_sample_period_us(CMS_SAMPLE_RATE, &samplePeriodAccumulator);
 
@@ -220,19 +191,10 @@ static void dss_push(const uint8_t data) {
 }
 
 [[noreturn]] void dss_core() {
-    audioCoreStopped = false;
-
     uint64_t nextSampleAt = time_us_64();
     uint32_t samplePeriodAccumulator = 0;
 
     while (true) {
-        if (audioCoreStopRequested) {
-            audioCoreStopped = true;
-            while (true) {
-                __wfe();
-            }
-        }
-
         if (dss_empty(dssChip)) {
             __wfe();
             nextSampleAt = time_us_64();
@@ -255,17 +217,10 @@ static void stop_audio_core(void) {
         return;
     }
 
-    audioCoreStopRequested = true;
-    __sev();
-
-    const absolute_time_t deadline = make_timeout_time_us(5000);
-    while (!audioCoreStopped && !time_reached(deadline)) {
-        tight_loop_contents();
-    }
-
+    // multicore_reset_core1() is a hardware PSM reset, so it stops core1
+    // unconditionally. The audio loops hold no spinlocks, so there is no
+    // need for a cooperative stop handshake before pulling the plug.
     multicore_reset_core1();
-    audioCoreStopRequested = false;
-    audioCoreStopped = true;
     audioCoreRunning = false;
 }
 
@@ -285,23 +240,15 @@ static void apply_audio_core_mode(const LptMode mode) {
     }
 
     if (mode == LPT_MODE_OPL2LPT) {
-        audioCoreStopRequested = false;
-        audioCoreStopped = false;
         multicore_launch_core1(opl2_core);
         audioCoreRunning = true;
     } else if (mode == LPT_MODE_DSS) {
-        audioCoreStopRequested = false;
-        audioCoreStopped = false;
         multicore_launch_core1(dss_core);
         audioCoreRunning = true;
     } else if (mode == LPT_MODE_TANDY2LPT) {
-        audioCoreStopRequested = false;
-        audioCoreStopped = false;
         multicore_launch_core1(tandy_core);
         audioCoreRunning = true;
     } else if (mode == LPT_MODE_CMS2LPT) {
-        audioCoreStopRequested = false;
-        audioCoreStopped = false;
         multicore_launch_core1(cms_core);
         audioCoreRunning = true;
     }
