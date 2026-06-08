@@ -16,7 +16,6 @@
 //     OPL SDL interface.
 //
 
-// todo replace opl_queue with pheap
 #include "config.h"
 
 #include <stdio.h>
@@ -40,7 +39,6 @@
 #include "opl.h"
 /* #include "opl_internal.h" */
 
-/* #include "opl_queue.h" */
 typedef struct
 {
     unsigned int rate;        // Number of times the timer is advanced per sec.
@@ -74,6 +72,17 @@ void OPL_Pico_Shutdown(void)
 
     OPL_delete(emu8950_opl);
     emu8950_opl = NULL;
+}
+
+void OPL_Pico_Reset(void)
+{
+    timer1.enabled = 0;
+    timer1.value = 0;
+    timer1.expire_time = 0;
+    timer2.enabled = 0;
+    timer2.value = 0;
+    timer2.expire_time = 0;
+    OPL_reset(emu8950_opl);
 }
 
 unsigned int OPL_Pico_PortRead(opl_port_t port)
