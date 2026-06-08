@@ -15,7 +15,6 @@
 #include "config.h"
 #include "tandy/tandy.h"
 #include "cms/cms.h"
-#include "covox/covox.h"
 #include "dss/dss.h"
 
 #define AUDIO_LEFT_PIN 14
@@ -36,6 +35,13 @@ typedef enum {
     LPT_MODE_CMS2LPT,
 } LptMode;
 
+typedef struct {
+    uint32_t sampleRate;
+    uint32_t periodUs;
+    uint32_t remainderUs;
+    uint32_t accumulator;
+} AudioSampleClock;
+
 static volatile LptMode currentLptMode = LPT_MODE_COVOX;
 static volatile LptMode requestedAudioMode = LPT_MODE_COVOX;
 
@@ -49,11 +55,8 @@ static LptMode activeAudioCoreMode = LPT_MODE_COVOX;
 static bool audioCoreRunning;
 static Tandy *tandyChip;
 static Cms *cmsChip;
-static Covox *covoxChip;
 static Dss *dssChip;
 
-// The IRQ runs lpt_dispatch, which filters the host command sequence before handing
-// the event to the current mode handler kept here. lpt_set_mode swaps modeHandler.
 static LptHandler modeHandler = lpt_handle_ignore;
 
 static void lpt_set_mode(LptMode mode);
@@ -62,12 +65,19 @@ static inline void mark_mode_activity(void) {
     lastModeActivityAtUs = time_us_32();
 }
 
-static inline uint32_t audio_sample_period_us(const uint32_t sampleRate, uint32_t *accumulator) {
-    *accumulator += 1000000u % sampleRate;
-    uint32_t period = 1000000u / sampleRate;
+static inline void audio_sample_clock_init(AudioSampleClock *clock, const uint32_t sampleRate) {
+    clock->sampleRate = sampleRate;
+    clock->periodUs = 1000000u / sampleRate;
+    clock->remainderUs = 1000000u % sampleRate;
+    clock->accumulator = 0;
+}
 
-    if (*accumulator >= sampleRate) {
-        *accumulator -= sampleRate;
+static inline uint32_t audio_sample_period_us(AudioSampleClock *clock) {
+    clock->accumulator += clock->remainderUs;
+    uint32_t period = clock->periodUs;
+
+    if (clock->accumulator >= clock->sampleRate) {
+        clock->accumulator -= clock->sampleRate;
         period++;
     }
 
@@ -79,15 +89,25 @@ static inline void audio_output(const uint16_t left_sample, const uint16_t right
     pwm_set_chan_level(audio_pwm_slice, pwm_channel_right, right_sample);
 }
 
-static inline void audio_output_8bit(const uint8_t left_sample, const uint8_t right_sample) {
-    audio_output((uint16_t) left_sample << 3, (uint16_t) right_sample << 3);
+static inline void audio_output_left_8bit(const uint8_t sample) {
+    pwm_set_chan_level(audio_pwm_slice, pwm_channel_left, (uint16_t) sample << 3);
 }
 
-static inline void covox_flush(void) {
-    uint8_t levels[2];
+static inline void audio_output_right_8bit(const uint8_t sample) {
+    pwm_set_chan_level(audio_pwm_slice, pwm_channel_right, (uint16_t) sample << 3);
+}
 
-    covox_sample(covoxChip, levels);
-    audio_output_8bit(levels[0], levels[1]);
+static inline void audio_output_mono_8bit(const uint8_t sample) {
+    audio_output_left_8bit(sample);
+    audio_output_right_8bit(sample);
+}
+
+static inline void audio_output_stereo_on_1(const LptBus current) {
+    if (current.strobe) {
+        audio_output_right_8bit(current.data);
+    } else {
+        audio_output_left_8bit(current.data);
+    }
 }
 
 static inline void audio_output_16bit(const int16_t left_sample, const int16_t right_sample) {
@@ -135,11 +155,12 @@ static void dss_push(const uint8_t data) {
 
 [[noreturn]] void opl2_core() {
     uint64_t nextSampleAt = time_us_64();
-    uint32_t samplePeriodAccumulator = 0;
+    AudioSampleClock sampleClock;
+    audio_sample_clock_init(&sampleClock, OPL_SAMPLE_RATE);
 
     while (true) {
         busy_wait_until(from_us_since_boot(nextSampleAt));
-        nextSampleAt += audio_sample_period_us(OPL_SAMPLE_RATE, &samplePeriodAccumulator);
+        nextSampleAt += audio_sample_period_us(&sampleClock);
 
         int32_t sample = 0;
 
@@ -150,11 +171,12 @@ static void dss_push(const uint8_t data) {
 
 [[noreturn]] void tandy_core() {
     uint64_t nextSampleAt = time_us_64();
-    uint32_t samplePeriodAccumulator = 0;
+    AudioSampleClock sampleClock;
+    audio_sample_clock_init(&sampleClock, TANDY_SAMPLE_RATE);
 
     while (true) {
         busy_wait_until(from_us_since_boot(nextSampleAt));
-        nextSampleAt += audio_sample_period_us(TANDY_SAMPLE_RATE, &samplePeriodAccumulator);
+        nextSampleAt += audio_sample_period_us(&sampleClock);
 
         int32_t output[2] = {0, 0};
 
@@ -165,11 +187,12 @@ static void dss_push(const uint8_t data) {
 
 [[noreturn]] void cms_core() {
     uint64_t nextSampleAt = time_us_64();
-    uint32_t samplePeriodAccumulator = 0;
+    AudioSampleClock sampleClock;
+    audio_sample_clock_init(&sampleClock, CMS_SAMPLE_RATE);
 
     while (true) {
         busy_wait_until(from_us_since_boot(nextSampleAt));
-        nextSampleAt += audio_sample_period_us(CMS_SAMPLE_RATE, &samplePeriodAccumulator);
+        nextSampleAt += audio_sample_period_us(&sampleClock);
 
         int32_t output[2] = {0, 0};
 
@@ -180,22 +203,23 @@ static void dss_push(const uint8_t data) {
 
 [[noreturn]] void dss_core() {
     uint64_t nextSampleAt = time_us_64();
-    uint32_t samplePeriodAccumulator = 0;
+    AudioSampleClock sampleClock;
+    audio_sample_clock_init(&sampleClock, DSS_SAMPLE_RATE);
 
     while (true) {
         if (dss_empty(dssChip)) {
             __wfe();
             nextSampleAt = time_us_64();
-            samplePeriodAccumulator = 0;
+            sampleClock.accumulator = 0;
             continue;
         }
 
         busy_wait_until(from_us_since_boot(nextSampleAt));
-        nextSampleAt += audio_sample_period_us(DSS_SAMPLE_RATE, &samplePeriodAccumulator);
+        nextSampleAt += audio_sample_period_us(&sampleClock);
 
         uint8_t sample;
         dss_sample(dssChip, &sample);
-        audio_output_8bit(sample, sample);
+        audio_output_mono_8bit(sample);
         dss_status_update();
     }
 }
@@ -205,9 +229,6 @@ static void stop_audio_core(void) {
         return;
     }
 
-    // multicore_reset_core1() is a hardware PSM reset, so it stops core1
-    // unconditionally. The audio loops hold no spinlocks, so there is no
-    // need for a cooperative stop handshake before pulling the plug.
     multicore_reset_core1();
     audioCoreRunning = false;
 }
@@ -227,19 +248,30 @@ static void apply_audio_core_mode(const LptMode mode) {
         dss_status_disable();
     }
 
-    void (*core_fn)(void) = NULL;
-
     switch (mode) {
-        case LPT_MODE_OPL2LPT:   core_fn = opl2_core;  break;
-        case LPT_MODE_DSS:       core_fn = dss_core;   break;
-        case LPT_MODE_TANDY2LPT: core_fn = tandy_core; break;
-        case LPT_MODE_CMS2LPT:   core_fn = cms_core;   break;
-        default: break; // COVOX / STEREO_ON_1 play straight from the IRQ, no core 1
-    }
+        case LPT_MODE_OPL2LPT:
+            multicore_launch_core1(opl2_core);
+            audioCoreRunning = true;
+            break;
 
-    if (core_fn) {
-        multicore_launch_core1(core_fn);
-        audioCoreRunning = true;
+        case LPT_MODE_DSS:
+            multicore_launch_core1(dss_core);
+            audioCoreRunning = true;
+            break;
+
+        case LPT_MODE_TANDY2LPT:
+            multicore_launch_core1(tandy_core);
+            audioCoreRunning = true;
+            break;
+
+        case LPT_MODE_CMS2LPT:
+            multicore_launch_core1(cms_core);
+            audioCoreRunning = true;
+            break;
+
+        case LPT_MODE_COVOX:
+        case LPT_MODE_STEREO_ON_1:
+            break;
     }
 }
 
@@ -251,27 +283,25 @@ static void lpt_handle_covox(const LptBus current) {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
-    // Disney Sound Source: INIT held high while -SELECT-IN latches a byte.
-    if (current.init && previous.selectIn && !current.selectIn) {
+    const bool disneySoundSourceWrite = current.init && previous.selectIn && !current.selectIn;
+    const bool stereoOn1Write = changed.strobe && !changed.init && !changed.selectIn && !changed.autoFeed;
+
+    if (disneySoundSourceWrite) {
         lpt_set_mode(LPT_MODE_DSS);
         dss_push(current.data);
         mark_mode_activity();
         return;
     }
 
-    // Stereo-on-1: a STROBE toggle with the other control lines quiet selects L/R.
-    if (changed.strobe && !changed.init && !changed.selectIn && !changed.autoFeed) {
+    if (stereoOn1Write) {
         lpt_set_mode(LPT_MODE_STEREO_ON_1);
-        covox_write_channel(covoxChip, current.data, current.strobe);
-        covox_flush();
+        audio_output_stereo_on_1(current);
         mark_mode_activity();
         return;
     }
 
-    // Plain mono Covox.
     if (changed.data) {
-        covox_write_mono(covoxChip, current.data);
-        covox_flush();
+        audio_output_mono_8bit(current.data);
         mark_mode_activity();
     }
 }
@@ -284,9 +314,10 @@ static void lpt_handle_stereo_on_1(const LptBus current) {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
-    if (changed.data || changed.strobe) {
-        covox_write_channel(covoxChip, current.data, current.strobe);
-        covox_flush();
+    const bool outputChanged = changed.data || changed.strobe;
+
+    if (outputChanged) {
+        audio_output_stereo_on_1(current);
         mark_mode_activity();
     }
 }
@@ -295,7 +326,7 @@ static void lpt_handle_dss(LptBus current) {
     LptBus previous = previousBus;
     previousBus = current;
 
-    bool selectInFall = previous.selectIn && !current.selectIn;
+    const bool selectInFall = previous.selectIn && !current.selectIn;
 
     if (selectInFall) {
         dss_push(current.data);
@@ -307,7 +338,7 @@ static void lpt_handle_tandy(LptBus current) {
     LptBus previous = previousBus;
     previousBus = current;
 
-    bool writeFall = previous.autoFeed && !current.autoFeed;
+    const bool writeFall = previous.autoFeed && !current.autoFeed;
 
     if (writeFall) {
         tandy_out(tandyChip, 0, current.data);
@@ -319,8 +350,8 @@ static void lpt_handle_cms(LptBus current) {
     LptBus previous = previousBus;
     previousBus = current;
 
-    bool firstCmsChipWrite = previous.autoFeed && !current.autoFeed;
-    bool secondCmsChipWrite = previous.selectIn && !current.selectIn;
+    const bool firstCmsChipWrite = previous.autoFeed && !current.autoFeed;
+    const bool secondCmsChipWrite = previous.selectIn && !current.selectIn;
 
     if (firstCmsChipWrite) {
         const uint16_t address = current.strobe ? 0x00u : 0x01u;
@@ -341,7 +372,7 @@ static void lpt_handle_opl2(LptBus current) {
     LptBus previous = previousBus;
     previousBus = current;
 
-    bool autoFeedFall = previous.autoFeed && !current.autoFeed;
+    const bool autoFeedFall = previous.autoFeed && !current.autoFeed;
 
     if (!autoFeedFall) {
         return;
@@ -389,40 +420,30 @@ static void lpt_set_mode(const LptMode mode) {
 
         case LPT_MODE_COVOX:
         default:
-            // lpt_handle_covox can re-enter lpt_set_mode from the IRQ when it detects a
-            // DAC sibling, so keep modeHandler the last write: nothing after it to clobber.
             modeHandler = lpt_handle_covox;
             break;
     }
 }
 
-// --- Host command channel -------------------------------------------------------
-// A host driver forces the device mode out of band by pulsing this signature on the
-// port: the all-low frame 0x000 (impossible during real sound traffic, which always
-// holds INIT high) then DEADBEEF and a mode byte, all on the data lines only (the
-// control nibble stays 0 after the preamble). Parsed above the mode handler, so it
-// works from any mode.
-//   mode byte = ASCII letter: 'C'=Covox/auto 'O'=OPL2 'T'=Tandy 'G'=Game Blaster (CMS).
-//   DSS and Stereo-on-1 are not commanded; they auto-detect from the Covox hub.
+// Host command channel: raw bus 000 DE AD BE EF, then mode byte C/O/T/G.
 static const uint16_t commandSignature[] = {0x000u, 0x0DEu, 0x0ADu, 0x0BEu, 0x0EFu};
 
 static void lpt_apply_command(const uint8_t id) {
-    switch (id & 0xDFu) { // fold ASCII letter to upper case
-        case 'C': lpt_set_mode(LPT_MODE_COVOX);     break; // Covox / DAC auto-detect
+    switch (id & 0xDFu) {
+        case 'C': lpt_set_mode(LPT_MODE_COVOX);     break;
         case 'O': lpt_set_mode(LPT_MODE_OPL2LPT);   break;
         case 'T': lpt_set_mode(LPT_MODE_TANDY2LPT); break;
-        case 'G': lpt_set_mode(LPT_MODE_CMS2LPT);   break; // Game Blaster (CMS)
-        default: break; // unrecognised / no argument: ignore
+        case 'G': lpt_set_mode(LPT_MODE_CMS2LPT);   break;
+        default: break;
     }
 }
 
-// Returns true when the event was swallowed as part of a command sequence.
 static bool lpt_consume_command(const LptBus bus) {
     static uint8_t matched;
 
     if (matched == sizeof commandSignature / sizeof commandSignature[0]) {
         matched = 0;
-        lpt_apply_command((uint8_t) bus.data); // frame after the signature is the mode byte
+        lpt_apply_command((uint8_t) bus.data);
         return true;
     }
 
@@ -431,7 +452,7 @@ static bool lpt_consume_command(const LptBus bus) {
         return true;
     }
 
-    if (bus.raw == commandSignature[0]) { // a fresh all-low preamble restarts the match
+    if (bus.raw == commandSignature[0]) {
         matched = 1;
         return true;
     }
@@ -451,8 +472,6 @@ static void lpt_dispatch(const LptBus bus) {
 static void lpt_update_idle_mode(void) {
     const LptMode mode = currentLptMode;
 
-    // The speculative DAC guesses (Stereo-on-1, DSS) revert to plain mono Covox after a
-    // gap. Synth modes are entered and left by host command, so they have no fallback.
     if (mode != LPT_MODE_STEREO_ON_1 && mode != LPT_MODE_DSS) {
         return;
     }
@@ -483,10 +502,9 @@ int main() {
 
     pwm_init(audio_pwm_slice, &config, true);
 
-    covoxChip = covox_create();
     dssChip = dss_create();
     dss_status_disable();
-    covox_flush();
+    audio_output_mono_8bit(128);
 
     tandyChip = tandy_create(TANDY_SAMPLE_RATE);
     cmsChip = cms_create(CMS_SAMPLE_RATE);

@@ -1,9 +1,3 @@
-//=========================================================
-//  dss.c
-//
-//  Disney Sound Source FIFO ring buffer.
-//=========================================================
-
 #include "dss.h"
 
 #include <stdlib.h>
@@ -14,13 +8,10 @@
 #define DSS_BUFFER_MASK (DSS_BUFFER_SIZE - 1u)
 #define DSS_SILENCE     128u
 
-// Indices are written from one context and read from another
-// (producer vs. consumer), so keep them volatile and order the
-// payload store ahead of the index publish.
 struct Dss {
     volatile uint32_t writeIndex;
     volatile uint32_t readIndex;
-    uint8_t buffer[DSS_BUFFER_SIZE];
+    volatile uint8_t buffer[DSS_BUFFER_SIZE];
     uint8_t lastSample;
 };
 
@@ -36,51 +27,32 @@ Dss *dss_create(void) {
     return dss;
 }
 
-void dss_destroy(Dss *dss) {
-    free(dss);
-}
-
 void dss_reset(Dss *dss) {
-    if (!dss) {
-        return;
-    }
-
-    dss->readIndex = dss->writeIndex;
+    dss->writeIndex = 0;
+    dss->readIndex = 0;
     dss->lastSample = DSS_SILENCE;
 }
 
 bool dss_full(Dss *dss) {
-    return dss && (dss->writeIndex - dss->readIndex) >= DSS_BUFFER_SIZE;
+    return (dss->writeIndex - dss->readIndex) >= DSS_BUFFER_SIZE;
 }
 
 bool dss_empty(Dss *dss) {
-    return !dss || dss->readIndex == dss->writeIndex;
+    return dss->readIndex == dss->writeIndex;
 }
 
-bool dss_write(Dss *dss, const uint8_t sample) {
-    if (!dss) {
-        return false;
-    }
-
+void dss_write(Dss *dss, const uint8_t sample) {
     const uint32_t head = dss->writeIndex;
 
     if ((head - dss->readIndex) >= DSS_BUFFER_SIZE) {
-        return false;
-    }
-
-    dss->buffer[head & DSS_BUFFER_MASK] = sample;
-    __sync_synchronize();
-    dss->writeIndex = head + 1;
-
-    return true;
-}
-
-void dss_sample(Dss *dss, uint8_t *out) {
-    if (!dss) {
-        *out = DSS_SILENCE;
         return;
     }
 
+    dss->buffer[head & DSS_BUFFER_MASK] = sample;
+    dss->writeIndex = head + 1;
+}
+
+void dss_sample(Dss *dss, uint8_t *out) {
     const uint32_t tail = dss->readIndex;
 
     if (tail != dss->writeIndex) {
