@@ -318,8 +318,8 @@ static void lpt_handle_stereo_on_1(const LptBus current) {
     }
 }
 
-static void lpt_handle_dss(LptBus current) {
-    LptBus previous = previousBus;
+static void lpt_handle_dss(const LptBus current) {
+    const LptBus previous = previousBus;
     previousBus = current;
 
     const bool selectInFall = previous.selectIn && !current.selectIn;
@@ -330,8 +330,8 @@ static void lpt_handle_dss(LptBus current) {
     }
 }
 
-static void HOT_CALLER lpt_handle_tandy(LptBus current) {
-    LptBus previous = previousBus;
+static void HOT_CALLER lpt_handle_tandy(const LptBus current) {
+    const LptBus previous = previousBus;
     previousBus = current;
 
     const bool writeFall = previous.autoFeed && !current.autoFeed;
@@ -342,8 +342,8 @@ static void HOT_CALLER lpt_handle_tandy(LptBus current) {
     }
 }
 
-static void HOT_CALLER lpt_handle_cms(LptBus current) {
-    LptBus previous = previousBus;
+static void HOT_CALLER lpt_handle_cms(const LptBus current) {
+    const LptBus previous = previousBus;
     previousBus = current;
 
     const bool firstCmsChipWrite = previous.autoFeed && !current.autoFeed;
@@ -364,8 +364,8 @@ static void HOT_CALLER lpt_handle_cms(LptBus current) {
     }
 }
 
-static void lpt_handle_opl2(LptBus current) {
-    LptBus previous = previousBus;
+static void lpt_handle_opl2(const LptBus current) {
+    const LptBus previous = previousBus;
     previousBus = current;
 
     const bool autoFeedFall = previous.autoFeed && !current.autoFeed;
@@ -422,7 +422,7 @@ static void lpt_set_mode(const LptMode mode) {
 }
 
 // Host command channel: raw bus 000 DE AD BE EF, then mode byte C/O/T/G.
-static const uint16_t commandSignature[] = {0x000u, 0x0DEu, 0x0ADu, 0x0BEu, 0x0EFu};
+static constexpr uint16_t commandSignature[] = {0x000u, 0x0DEu, 0x0ADu, 0x0BEu, 0x0EFu};
 
 static void lpt_apply_command(const uint8_t id) {
     switch (id & 0xDFu) {
@@ -477,7 +477,7 @@ static void lpt_update_idle_mode(void) {
     }
 }
 
-int main() {
+[[noreturn]] int main() {
     hw_set_bits(&vreg_and_chip_reset_hw->vreg, VREG_AND_CHIP_RESET_VREG_VSEL_BITS);
     busy_wait_us(50);
     set_sys_clock_hz(400 * MHZ, true);
@@ -510,9 +510,9 @@ int main() {
     lpt_set_mode(LPT_MODE_COVOX);
     lptHandler = lpt_dispatch;
 
-    PIO pio = pio0;
-    uint sm = pio_claim_unused_sm(pio, true);
-    uint offset = pio_add_program(pio, &lpt_bus_program);
+    const auto pio = pio0;
+    const uint sm = pio_claim_unused_sm(pio, true);
+    const uint offset = pio_add_program(pio, &lpt_bus_program);
     lpt_bus_program_init(pio, sm, offset);
 
     while (true) {
