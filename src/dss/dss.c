@@ -2,10 +2,8 @@
 
 #pragma GCC optimize("Ofast")
 
-static Dss dssInstance;
+Dss dss;
 
-Dss *dss_init(void) {
-    dss_reset(&dssInstance);
-
-    return &dssInstance;
+void dss_init(void) {
+    dss_reset();
 }

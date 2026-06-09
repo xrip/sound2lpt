@@ -35,59 +35,51 @@ typedef struct {
 } TandyVoice;
 
 struct Tandy {
-    uint32_t sampleRate;
     uint8_t lastFrequencyChannel;
     uint8_t noiseControl;
     uint16_t prng;
     TandyVoice voice[4];
-};
+} tandy;
 
-static uint32_t tandy_step_from_divisor(Tandy *tandy, uint16_t divisor) {
+static uint32_t tandy_step_from_divisor(const uint16_t divisor) {
     return (uint32_t)(
         ((uint64_t)TANDY_INTERNAL_CLOCK << TANDY_FRAC_BITS) /
-        ((uint64_t)tandy->sampleRate * (divisor ? divisor : 0x400u))
+        ((uint64_t)TANDY_SAMPLERATE * (divisor ? divisor : 0x400u))
     );
 }
 
-static Tandy tandyInstance;
 
-Tandy *tandy_init(uint32_t sample_rate) {
-    tandyInstance.sampleRate = sample_rate;
-    tandy_reset(&tandyInstance);
-
-    return &tandyInstance;
+void tandy_init(void) {
+    tandy_reset();
 }
 
-void tandy_reset(Tandy *tandy) {
-    const uint32_t sampleRate = tandy->sampleRate;
+void tandy_reset(void) {
+    memset(&tandy, 0, sizeof(tandy));
 
-    memset(tandy, 0, sizeof(*tandy));
-
-    tandy->sampleRate = sampleRate;
-    tandy->prng = TANDY_PRNG_INITIAL;
+    tandy.prng = TANDY_PRNG_INITIAL;
 }
 
-void tandy_out(Tandy *tandy, uint16_t address, uint8_t data) {
+void tandy_out(uint16_t address, uint8_t data) {
     (void)address;
 
     uint8_t reg = (data >> 4) & 7;
 
     if (!(data & 0x80)) {
-        if (tandy->lastFrequencyChannel > 2) {
+        if (tandy.lastFrequencyChannel > 2) {
             return;
         }
 
-        reg = tandy->lastFrequencyChannel * 2;
+        reg = tandy.lastFrequencyChannel * 2;
     }
 
     const uint8_t channel = (reg >> 1) & 3;
-    TandyVoice *voice = &tandy->voice[channel];
+    TandyVoice *voice = &tandy.voice[channel];
 
     switch (reg) {
         case 0:
         case 2:
         case 4:
-            tandy->lastFrequencyChannel = channel;
+            tandy.lastFrequencyChannel = channel;
 
             if (data & 0x80) {
                 voice->frequency = (voice->frequency & 0x3f0u) | (data & 0x00fu);
@@ -95,10 +87,10 @@ void tandy_out(Tandy *tandy, uint16_t address, uint8_t data) {
                 voice->frequency = (voice->frequency & 0x00fu) | ((uint16_t)data << 4u & 0x3f0u);
             }
 
-            voice->step = tandy_step_from_divisor(tandy, voice->frequency);
+            voice->step = tandy_step_from_divisor(voice->frequency);
 
-            if (channel == 2 && (tandy->noiseControl & 3) == 3) {
-                tandy->voice[3].step = voice->step;
+            if (channel == 2 && (tandy.noiseControl & 3) == 3) {
+                tandy.voice[3].step = voice->step;
             }
             break;
 
@@ -110,67 +102,68 @@ void tandy_out(Tandy *tandy, uint16_t address, uint8_t data) {
             break;
 
         case 6:
-            tandy->lastFrequencyChannel = 3;
+            tandy.lastFrequencyChannel = 3;
 
             // Some SN76496 variants reset PRNG on every noise-register write,
             // but that breaks Maniac Mansion drums. Keep DREAMM/PicoGUS behavior:
             // reset only when white/periodic noise bit changes.
-            if ((data ^ tandy->noiseControl) & 0x04) {
-                tandy->prng = TANDY_PRNG_INITIAL;
+            if ((data ^ tandy.noiseControl) & 0x04) {
+                tandy.prng = TANDY_PRNG_INITIAL;
             }
 
-            tandy->noiseControl = data & 0x07;
+            tandy.noiseControl = data & 0x07;
 
-            if ((tandy->noiseControl & 3) == 3) {
-                voice->step = tandy->voice[2].step;
+            if ((tandy.noiseControl & 3) == 3) {
+                voice->step = tandy.voice[2].step;
             } else {
-                voice->step = tandy_step_from_divisor(tandy, 16u << (tandy->noiseControl & 3));
+                voice->step = tandy_step_from_divisor(16u << (tandy.noiseControl & 3));
             }
             break;
     }
 }
 
-void tandy_generate(Tandy *tandy, int32_t *output, uint32_t frames) {
-    for (uint32_t frame = 0; frame < frames; frame++) {
-        int32_t result = 0;
+void tandy_sample(int32_t output[2]) {
+    int32_t result = 0;
 
-        tandy->voice[0].position += tandy->voice[0].step;
-        if (tandy->voice[0].position & TANDY_FRAC_HALF) {
-            result += tandy->voice[0].volume;
-        }
-
-        tandy->voice[1].position += tandy->voice[1].step;
-        if (tandy->voice[1].position & TANDY_FRAC_HALF) {
-            result += tandy->voice[1].volume;
-        }
-
-        tandy->voice[2].position += tandy->voice[2].step;
-        if (tandy->voice[2].position & TANDY_FRAC_HALF) {
-            result += tandy->voice[2].volume;
-        }
-
-        tandy->voice[3].position += tandy->voice[3].step;
-        while (tandy->voice[3].position >= TANDY_FRAC_ONE) {
-            tandy->voice[3].position -= TANDY_FRAC_ONE;
-
-            if (!(tandy->noiseControl & 4)) {
-                tandy->prng = (tandy->prng >> 1) | ((tandy->prng & 1) << 14);
-            } else {
-                tandy->prng = (tandy->prng >> 1) |
-                    (((tandy->prng ^ (~tandy->prng >> 4)) & 1) << 14);
-            }
-        }
-
-        if (tandy->prng & 1) {
-            result += tandy->voice[3].volume;
-        }
-
-        // DREAMM/PicoGUS output is inverted.
-        *output++ -= result;
-        *output++ -= result;
+    tandy.voice[0].position += tandy.voice[0].step;
+    if (tandy.voice[0].position & TANDY_FRAC_HALF) {
+        result += tandy.voice[0].volume;
     }
+
+    tandy.voice[1].position += tandy.voice[1].step;
+    if (tandy.voice[1].position & TANDY_FRAC_HALF) {
+        result += tandy.voice[1].volume;
+    }
+
+    tandy.voice[2].position += tandy.voice[2].step;
+    if (tandy.voice[2].position & TANDY_FRAC_HALF) {
+        result += tandy.voice[2].volume;
+    }
+
+    tandy.voice[3].position += tandy.voice[3].step;
+    while (tandy.voice[3].position >= TANDY_FRAC_ONE) {
+        tandy.voice[3].position -= TANDY_FRAC_ONE;
+
+        if (!(tandy.noiseControl & 4)) {
+            tandy.prng = (tandy.prng >> 1) | ((tandy.prng & 1) << 14);
+        } else {
+            tandy.prng = (tandy.prng >> 1) |
+                (((tandy.prng ^ (~tandy.prng >> 4)) & 1) << 14);
+        }
+    }
+
+    if (tandy.prng & 1) {
+        result += tandy.voice[3].volume;
+    }
+
+    // DREAMM/PicoGUS output is inverted.
+    output[0] -= result;
+    output[1] -= result;
 }
 
-void tandy_sample(Tandy *tandy, int32_t output[2]) {
-    tandy_generate(tandy, output, 1);
+void tandy_generate(int32_t *output, const uint32_t frames) {
+    for (uint32_t frame = 0; frame < frames; frame++) {
+        tandy_sample(output);
+        output += 2;
+    }
 }

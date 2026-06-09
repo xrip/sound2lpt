@@ -11,18 +11,20 @@
 
 #include <stdint.h>
 
+#include "config.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct Tandy Tandy;
+#define TANDY_SAMPLERATE PICO_SOUND_SAMPLE_FREQ
 
-Tandy *tandy_init(uint32_t sample_rate);
-void tandy_reset(Tandy *tandy);
+void tandy_init(void);
+void tandy_reset(void);
 
-void tandy_out(Tandy *tandy, uint16_t address, uint8_t data);
-void tandy_generate(Tandy *tandy, int32_t *output, uint32_t frames);
-void tandy_sample(Tandy *tandy, int32_t output[2]);
+void tandy_out(uint16_t address, uint8_t data);
+void tandy_generate(int32_t *output, uint32_t frames);
+void tandy_sample(int32_t output[2]);
 
 #ifdef __cplusplus
 }

@@ -2,11 +2,13 @@
 
 #include <stdint.h>
 
-typedef struct Cms Cms;
+#include "config.h"
 
-Cms *cms_init(int sample_rate);
-void cms_reset(Cms *cms);
+#define CMS_SAMPLERATE PICO_SOUND_SAMPLE_FREQ
 
-void cms_sample(Cms *cms, int32_t output[2]);
-void cms_out(Cms *cms, uint16_t address, uint8_t value);
-uint8_t cms_in(Cms *cms, uint16_t address);
+void cms_init(void);
+void cms_reset(void);
+
+void cms_sample(int32_t output[2]);
+void cms_out(uint16_t address, uint8_t value);
+uint8_t cms_in(uint16_t address);

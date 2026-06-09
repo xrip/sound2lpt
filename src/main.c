@@ -22,8 +22,6 @@
 #define DSS_BUSY_PIN 12
 #define DSS_ACK_PIN 13
 #define OPL_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
-#define TANDY_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
-#define CMS_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define MODE_FALLBACK_US 500000u
 #define HOT_CALLER __attribute__((flatten))
 
@@ -54,9 +52,6 @@ static uint pwm_channel_left;
 static uint pwm_channel_right;
 static LptMode activeAudioCoreMode = LPT_MODE_COVOX;
 static bool audioCoreRunning;
-static Tandy *tandyChip;
-static Cms *cmsChip;
-static Dss *dssChip;
 
 static LptHandler modeHandler = lpt_handle_ignore;
 
@@ -142,14 +137,14 @@ static void dss_status_disable(void) {
 }
 
 static void dss_status_update(void) {
-    const bool full = dss_full(dssChip);
+    const bool full = dss_full();
 
     dss_status_set_pin(DSS_BUSY_PIN, full);
     dss_status_set_pin(DSS_ACK_PIN, full);
 }
 
 static void dss_push(const uint8_t data) {
-    dss_write(dssChip, data);
+    dss_write(data);
     dss_status_update();
     __sev();
 }
@@ -173,7 +168,7 @@ static void dss_push(const uint8_t data) {
 [[noreturn]] void HOT_CALLER tandy_core() {
     uint64_t nextSampleAt = time_us_64();
     AudioSampleClock sampleClock;
-    audio_sample_clock_init(&sampleClock, TANDY_SAMPLE_RATE);
+    audio_sample_clock_init(&sampleClock, TANDY_SAMPLERATE);
 
     while (true) {
         busy_wait_until(from_us_since_boot(nextSampleAt));
@@ -181,7 +176,7 @@ static void dss_push(const uint8_t data) {
 
         int32_t output[2] = {0, 0};
 
-        tandy_sample(tandyChip, output);
+        tandy_sample(output);
         audio_output_16bit(clamp16(output[0]), clamp16(output[1]));
     }
 }
@@ -189,7 +184,7 @@ static void dss_push(const uint8_t data) {
 [[noreturn]] void HOT_CALLER cms_core() {
     uint64_t nextSampleAt = time_us_64();
     AudioSampleClock sampleClock;
-    audio_sample_clock_init(&sampleClock, CMS_SAMPLE_RATE);
+    audio_sample_clock_init(&sampleClock, CMS_SAMPLERATE);
 
     while (true) {
         busy_wait_until(from_us_since_boot(nextSampleAt));
@@ -197,7 +192,7 @@ static void dss_push(const uint8_t data) {
 
         int32_t output[2] = {0, 0};
 
-        cms_sample(cmsChip, output);
+        cms_sample(output);
         audio_output_16bit(clamp16(output[0]), clamp16(output[1]));
     }
 }
@@ -208,7 +203,7 @@ static void dss_push(const uint8_t data) {
     audio_sample_clock_init(&sampleClock, DSS_SAMPLE_RATE);
 
     while (true) {
-        if (dss_empty(dssChip)) {
+        if (dss_empty()) {
             __wfe();
             nextSampleAt = time_us_64();
             sampleClock.accumulator = 0;
@@ -219,7 +214,7 @@ static void dss_push(const uint8_t data) {
         nextSampleAt += audio_sample_period_us(&sampleClock);
 
         uint8_t sample;
-        dss_sample(dssChip, &sample);
+        dss_sample(&sample);
         audio_output_mono_8bit(sample);
         dss_status_update();
     }
@@ -245,7 +240,7 @@ static void apply_audio_core_mode(const LptMode mode) {
     activeAudioCoreMode = mode;
 
     if (previousMode == LPT_MODE_DSS && mode != LPT_MODE_DSS) {
-        dss_reset(dssChip);
+        dss_reset();
         dss_status_disable();
     }
 
@@ -342,7 +337,7 @@ static void HOT_CALLER lpt_handle_tandy(LptBus current) {
     const bool writeFall = previous.autoFeed && !current.autoFeed;
 
     if (writeFall) {
-        tandy_out(tandyChip, 0, current.data);
+        tandy_out(0, current.data);
         mark_mode_activity();
     }
 }
@@ -357,14 +352,14 @@ static void HOT_CALLER lpt_handle_cms(LptBus current) {
     if (firstCmsChipWrite) {
         const uint16_t address = current.strobe ? 0x00u : 0x01u;
 
-        cms_out(cmsChip, address, current.data);
+        cms_out(address, current.data);
         mark_mode_activity();
     }
 
     if (secondCmsChipWrite) {
         const uint16_t address = current.strobe ? 0x02u : 0x03u;
 
-        cms_out(cmsChip, address, current.data);
+        cms_out(address, current.data);
         mark_mode_activity();
     }
 }
@@ -410,12 +405,12 @@ static void lpt_set_mode(const LptMode mode) {
             break;
 
         case LPT_MODE_TANDY2LPT:
-            tandy_reset(tandyChip);
+            tandy_reset();
             modeHandler = lpt_handle_tandy;
             break;
 
         case LPT_MODE_CMS2LPT:
-            cms_reset(cmsChip);
+            cms_reset();
             modeHandler = lpt_handle_cms;
             break;
 
@@ -503,12 +498,12 @@ int main() {
 
     pwm_init(audio_pwm_slice, &config, true);
 
-    dssChip = dss_init();
+    dss_init();
     dss_status_disable();
     audio_output_mono_8bit(128);
 
-    tandyChip = tandy_init(TANDY_SAMPLE_RATE);
-    cmsChip = cms_init(CMS_SAMPLE_RATE);
+    tandy_init();
+    cms_init();
     OPL_Pico_Init(0x388);
 
     multicore_reset_core1();
@@ -526,7 +521,5 @@ int main() {
         tight_loop_contents();
     }
 }
-
-
 
 
