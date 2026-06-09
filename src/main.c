@@ -337,7 +337,7 @@ static void HOT_CALLER lpt_handle_tandy(const LptBus current) {
     const bool writeFall = previous.autoFeed && !current.autoFeed;
 
     if (writeFall) {
-        tandy_out(0, current.data);
+        tandy_out(current.data);
         mark_mode_activity();
     }
 }

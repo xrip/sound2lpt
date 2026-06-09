@@ -65,15 +65,13 @@ TANDY_FORCE_INLINE void tandy_init(void) {
     tandy_reset();
 }
 
-TANDY_FORCE_INLINE void tandy_out(const uint16_t address, const uint8_t data) {
-    static const int16_t tandyVolumeTable[16] = {
+TANDY_FORCE_INLINE void tandy_out( const uint8_t data) {
+    static constexpr int16_t tandyVolumeTable[16] = {
         8191, 6506, 5168, 4105,
         3261, 2590, 2057, 1634,
         1298, 1031, 819,  651,
         517,  411,  326,  0
     };
-
-    (void)address;
 
     uint8_t reg = (data >> 4) & 7;
 
