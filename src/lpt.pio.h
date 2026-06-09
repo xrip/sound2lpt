@@ -65,10 +65,8 @@ typedef union {
         uint16_t unused   : 4;
     };
 } LptBus;
-static volatile LptBus previousBus;
 typedef void (*LptHandler)(LptBus bus);
-static void lpt_handle_ignore(const LptBus bus) { (void)bus; }
-static LptHandler lptHandler = lpt_handle_ignore;
+static LptHandler lptHandler;
 static PIO lpt_PIO;
 static uint lpt_SM;
 static uint lpt_IRQ;

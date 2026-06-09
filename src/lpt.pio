@@ -39,11 +39,8 @@ typedef union {
 
 } LptBus;
 
-static volatile LptBus previousBus;
-
 typedef void (*LptHandler)(LptBus bus);
-static void lpt_handle_ignore(const LptBus bus) { (void)bus; }
-static LptHandler lptHandler = lpt_handle_ignore;
+static LptHandler lptHandler;
 
 
 static PIO lpt_PIO;

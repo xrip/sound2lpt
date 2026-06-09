@@ -46,6 +46,8 @@ typedef struct {
 static volatile LptMode currentLptMode = LPT_MODE_COVOX;
 static volatile LptMode requestedAudioMode = LPT_MODE_COVOX;
 
+static LptBus previousBus;
+
 static uint16_t oplLatchedAddress;
 static volatile uint32_t lastModeActivityAtUs;
 
@@ -54,7 +56,14 @@ static uint pwm_channel_left;
 static uint pwm_channel_right;
 static LptMode activeAudioCoreMode = LPT_MODE_COVOX;
 
-static LptHandler modeHandler = lpt_handle_ignore;
+typedef void (*ModeHandler)(LptBus current, LptBus previous);
+
+static void mode_handle_ignore(const LptBus current, const LptBus previous) {
+    (void) current;
+    (void) previous;
+}
+
+static ModeHandler modeHandler = mode_handle_ignore;
 
 static void lpt_set_mode(LptMode mode);
 
@@ -249,10 +258,7 @@ static void apply_audio_core_mode(const LptMode mode) {
     pwm_set_wrap(audio_pwm_slice, synth ? AUDIO_PWM_WRAP_SYNTH : AUDIO_PWM_WRAP_DAC);
 }
 
-static void lpt_handle_covox(const LptBus current) {
-    const LptBus previous = previousBus;
-    previousBus = current;
-
+static void lpt_handle_covox(const LptBus current, const LptBus previous) {
     const LptBus changed = {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
@@ -263,92 +269,50 @@ static void lpt_handle_covox(const LptBus current) {
     if (disneySoundSourceWrite) {
         lpt_set_mode(LPT_MODE_DSS);
         dss_push(current.data);
-        mark_mode_activity();
-        return;
-    }
-
-    if (stereoOn1Write) {
+    } else if (stereoOn1Write) {
         lpt_set_mode(LPT_MODE_STEREO_ON_1);
         audio_output_stereo_on_1(current);
-        mark_mode_activity();
-        return;
-    }
-
-    if (changed.data) {
+    } else if (changed.data) {
         audio_output_mono_8bit(current.data);
-        mark_mode_activity();
     }
 }
 
-static void lpt_handle_stereo_on_1(const LptBus current) {
-    const LptBus previous = previousBus;
-    previousBus = current;
-
+static void lpt_handle_stereo_on_1(const LptBus current, const LptBus previous) {
     const LptBus changed = {
         .raw = (uint16_t) (previous.raw ^ current.raw),
     };
 
-    const bool outputChanged = changed.data || changed.strobe;
-
-    if (outputChanged) {
+    if (changed.data || changed.strobe) {
         audio_output_stereo_on_1(current);
         mark_mode_activity();
     }
 }
 
-static void lpt_handle_dss(const LptBus current) {
-    const LptBus previous = previousBus;
-    previousBus = current;
-
-    const bool selectInFall = previous.selectIn && !current.selectIn;
-
-    if (selectInFall) {
+static void lpt_handle_dss(const LptBus current, const LptBus previous) {
+    if (previous.selectIn && !current.selectIn) {
         dss_push(current.data);
         mark_mode_activity();
     }
 }
 
-static void HOT_CALLER lpt_handle_tandy(const LptBus current) {
-    const LptBus previous = previousBus;
-    previousBus = current;
-
-    const bool writeFall = previous.autoFeed && !current.autoFeed;
-
-    if (writeFall) {
+static void HOT_CALLER lpt_handle_tandy(const LptBus current, const LptBus previous) {
+    if (previous.autoFeed && !current.autoFeed) {
         tandy_out(current.data);
-        mark_mode_activity();
     }
 }
 
-static void HOT_CALLER lpt_handle_cms(const LptBus current) {
-    const LptBus previous = previousBus;
-    previousBus = current;
-
-    const bool firstCmsChipWrite = previous.autoFeed && !current.autoFeed;
-    const bool secondCmsChipWrite = previous.selectIn && !current.selectIn;
-
-    if (firstCmsChipWrite) {
-        const uint16_t address = current.strobe ? 0x00u : 0x01u;
-
-        cms_out(address, current.data);
-        mark_mode_activity();
+static void HOT_CALLER lpt_handle_cms(const LptBus current, const LptBus previous) {
+    if (previous.autoFeed && !current.autoFeed) {
+        cms_out(current.strobe ? 0x00u : 0x01u, current.data);
     }
 
-    if (secondCmsChipWrite) {
-        const uint16_t address = current.strobe ? 0x02u : 0x03u;
-
-        cms_out(address, current.data);
-        mark_mode_activity();
+    if (previous.selectIn && !current.selectIn) {
+        cms_out(current.strobe ? 0x02u : 0x03u, current.data);
     }
 }
 
-static void lpt_handle_opl2(const LptBus current) {
-    const LptBus previous = previousBus;
-    previousBus = current;
-
-    const bool autoFeedFall = previous.autoFeed && !current.autoFeed;
-
-    if (!autoFeedFall) {
+static void lpt_handle_opl2(const LptBus current, const LptBus previous) {
+    if (!(previous.autoFeed && !current.autoFeed)) {
         return;
     }
 
@@ -357,8 +321,6 @@ static void lpt_handle_opl2(const LptBus current) {
     } else {
         oplLatchedAddress = current.data;
     }
-
-    mark_mode_activity();
 }
 
 static void lpt_set_mode(const LptMode mode) {
@@ -440,7 +402,9 @@ static void lpt_dispatch(const LptBus bus) {
         return;
     }
 
-    modeHandler(bus);
+    const LptBus previous = previousBus;
+    previousBus = bus;
+    modeHandler(bus, previous);
 }
 
 static void lpt_update_idle_mode(void) {
