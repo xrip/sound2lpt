@@ -21,6 +21,8 @@
 #define AUDIO_RIGHT_PIN 15
 #define DSS_BUSY_PIN 12
 #define DSS_ACK_PIN 13
+#define AUDIO_PWM_WRAP_DAC 255u
+#define AUDIO_PWM_WRAP_SYNTH 2047u
 #define OPL_SAMPLE_RATE PICO_SOUND_SAMPLE_FREQ
 #define MODE_FALLBACK_US 500000u
 #define HOT_CALLER __attribute__((flatten))
@@ -51,7 +53,6 @@ static uint audio_pwm_slice;
 static uint pwm_channel_left;
 static uint pwm_channel_right;
 static LptMode activeAudioCoreMode = LPT_MODE_COVOX;
-static bool audioCoreRunning;
 
 static LptHandler modeHandler = lpt_handle_ignore;
 
@@ -86,11 +87,11 @@ static inline void audio_output(const uint16_t left_sample, const uint16_t right
 }
 
 static inline void audio_output_left_8bit(const uint8_t sample) {
-    pwm_set_chan_level(audio_pwm_slice, pwm_channel_left, (uint16_t) sample << 3);
+    pwm_set_chan_level(audio_pwm_slice, pwm_channel_left, sample);
 }
 
 static inline void audio_output_right_8bit(const uint8_t sample) {
-    pwm_set_chan_level(audio_pwm_slice, pwm_channel_right, (uint16_t) sample << 3);
+    pwm_set_chan_level(audio_pwm_slice, pwm_channel_right, sample);
 }
 
 static inline void audio_output_mono_8bit(const uint8_t sample) {
@@ -220,55 +221,32 @@ static void dss_push(const uint8_t data) {
     }
 }
 
-static void stop_audio_core(void) {
-    if (!audioCoreRunning) {
-        return;
-    }
-
-    multicore_reset_core1();
-    audioCoreRunning = false;
-}
-
 static void apply_audio_core_mode(const LptMode mode) {
     if (mode == activeAudioCoreMode) {
         return;
     }
-
-    const LptMode previousMode = activeAudioCoreMode;
-
-    stop_audio_core();
     activeAudioCoreMode = mode;
 
-    if (previousMode == LPT_MODE_DSS && mode != LPT_MODE_DSS) {
+    multicore_reset_core1();
+
+    if (mode != LPT_MODE_DSS) {
         dss_reset();
         dss_status_disable();
     }
 
     switch (mode) {
-        case LPT_MODE_OPL2LPT:
-            multicore_launch_core1(opl2_core);
-            audioCoreRunning = true;
-            break;
-
-        case LPT_MODE_DSS:
-            multicore_launch_core1(dss_core);
-            audioCoreRunning = true;
-            break;
-
-        case LPT_MODE_TANDY2LPT:
-            multicore_launch_core1(tandy_core);
-            audioCoreRunning = true;
-            break;
-
-        case LPT_MODE_CMS2LPT:
-            multicore_launch_core1(cms_core);
-            audioCoreRunning = true;
-            break;
-
-        case LPT_MODE_COVOX:
-        case LPT_MODE_STEREO_ON_1:
-            break;
+        case LPT_MODE_OPL2LPT:   multicore_launch_core1(opl2_core);  break;
+        case LPT_MODE_TANDY2LPT: multicore_launch_core1(tandy_core); break;
+        case LPT_MODE_CMS2LPT:   multicore_launch_core1(cms_core);   break;
+        case LPT_MODE_DSS:       multicore_launch_core1(dss_core);   break;
+        default: break;
     }
+
+    const bool synth = mode == LPT_MODE_OPL2LPT
+                    || mode == LPT_MODE_TANDY2LPT
+                    || mode == LPT_MODE_CMS2LPT;
+
+    pwm_set_wrap(audio_pwm_slice, synth ? AUDIO_PWM_WRAP_SYNTH : AUDIO_PWM_WRAP_DAC);
 }
 
 static void lpt_handle_covox(const LptBus current) {
@@ -494,7 +472,7 @@ static void lpt_update_idle_mode(void) {
 
     pwm_config config = pwm_get_default_config();
     pwm_config_set_clkdiv(&config, 1.0f);
-    pwm_config_set_wrap(&config, 2047);
+    pwm_config_set_wrap(&config, AUDIO_PWM_WRAP_DAC);
 
     pwm_init(audio_pwm_slice, &config, true);
 
@@ -521,5 +499,4 @@ static void lpt_update_idle_mode(void) {
         tight_loop_contents();
     }
 }
-
 
