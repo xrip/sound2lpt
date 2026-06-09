@@ -20,6 +20,10 @@
 #define CMS_NOISE_FREQ_512  (CMS_MASTER_CLOCK / 512)
 #define CMS_NOISE_FREQ_1024 (CMS_MASTER_CLOCK / 1024)
 
+// SAA1099 noise LFSR: x^18 + x^11 + x (taps 17/10, plain XOR), all-ones seed,
+// per MAME saa1099.cpp and DREAMM/square.cpp.
+#define CMS_NOISE_LFSR_SEED 0x3ffffu
+
 typedef struct {
     uint8_t selectedRegister[CMS_CHIPS];
     uint8_t registers[CMS_CHIPS][CMS_REGISTERS];
@@ -32,7 +36,7 @@ typedef struct {
     uint8_t voiceState[CMS_CHIPS][CMS_VOICES];
 
     uint8_t noiseType[CMS_CHIPS][CMS_NOISES];
-    uint16_t noiseShiftRegister[CMS_CHIPS][CMS_NOISES];
+    uint32_t noiseShiftRegister[CMS_CHIPS][CMS_NOISES];
     int noiseCounter[CMS_CHIPS][CMS_NOISES];
 
     uint8_t latchedData;
@@ -42,6 +46,14 @@ extern Cms cms;
 
 CMS_FORCE_INLINE void cms_reset(void) {
     memset(&cms, 0, sizeof(cms));
+
+    // The noise XOR polynomial locks at zero from an all-zero state, so seed
+    // both LFSRs non-zero (MAME initialises to all ones).
+    for (int chip = 0; chip < CMS_CHIPS; chip++) {
+        for (int noise = 0; noise < CMS_NOISES; noise++) {
+            cms.noiseShiftRegister[chip][noise] = CMS_NOISE_LFSR_SEED;
+        }
+    }
 }
 
 CMS_FORCE_INLINE void cms_init(void) {
@@ -78,10 +90,11 @@ CMS_FORCE_INLINE void cms_sample(int32_t output[2]) {
             while (cms.noiseCounter[chip][noise] >= CMS_SAMPLERATE) {
                 cms.noiseCounter[chip][noise] -= CMS_SAMPLERATE;
 
+                // x^18 + x^11 + x: feedback = bit17 XOR bit10.
                 cms.noiseShiftRegister[chip][noise] =
                     (cms.noiseShiftRegister[chip][noise] << 1) |
-                    !(((cms.noiseShiftRegister[chip][noise] & 0x4000) >> 8) ^
-                      (cms.noiseShiftRegister[chip][noise] & 0x0040));
+                    (((cms.noiseShiftRegister[chip][noise] >> 17) ^
+                      (cms.noiseShiftRegister[chip][noise] >> 10)) & 1);
             }
         }
 
@@ -93,12 +106,11 @@ CMS_FORCE_INLINE void cms_sample(int32_t output[2]) {
             const int16_t volumeRight =
                 cmsVolumeTable[cms.voiceVolume[chip][voice][1]];
 
-            if (cms.registers[chip][0x14] & voiceMask) {
-                if (cms.voiceState[chip][voice]) {
-                    output[0] += volumeLeft;
-                    output[1] += volumeRight;
-                }
+            const uint8_t toneEnabled = cms.registers[chip][0x14] & voiceMask;
+            const uint8_t noiseEnabled = cms.registers[chip][0x15] & voiceMask;
 
+            // Advance the tone oscillator whenever it is enabled.
+            if (toneEnabled) {
                 cms.voiceCounter[chip][voice] += cms.voiceFrequency[chip][voice];
 
                 if (cms.voiceCounter[chip][voice] >= CMS_SAMPLERATE) {
@@ -107,13 +119,20 @@ CMS_FORCE_INLINE void cms_sample(int32_t output[2]) {
                 }
             }
 
-            if (cms.registers[chip][0x15] & voiceMask) {
-                const int noise = voice >= 3;
+            const int toneHigh = toneEnabled && cms.voiceState[chip][voice];
+            const int noiseHigh =
+                noiseEnabled && (cms.noiseShiftRegister[chip][voice >= 3] & 1);
 
-                if (cms.noiseShiftRegister[chip][noise] & 1) {
-                    output[0] += volumeLeft;
-                    output[1] += volumeRight;
-                }
+            // DREAMM/square.cpp mixing: with both sources enabled the output is
+            // gated by the tone wave and doubled when the noise bit is also high;
+            // otherwise a single enabled source contributes at unit level.
+            const int level = (toneEnabled && noiseEnabled)
+                ? (toneHigh ? (noiseHigh ? 2 : 1) : 0)
+                : ((toneHigh || noiseHigh) ? 1 : 0);
+
+            if (level) {
+                output[0] += volumeLeft * level;
+                output[1] += volumeRight * level;
             }
         }
     }
@@ -150,8 +169,11 @@ CMS_FORCE_INLINE void cms_out(const uint16_t address, const uint8_t value) {
                     cms.frequencyLatch[chip][voice] =
                         (cms.frequencyLatch[chip][voice] & 0x700) | value;
 
+                    // square output toggles voiceState, halving the rate, so the
+                    // numerator is master/256 (not /512) to land on the SAA1099
+                    // tone frequency master/512 * 2^octave / (511 - freq).
                     cms.voiceFrequency[chip][voice] =
-                        ((CMS_MASTER_CLOCK / 512) <<
+                        ((CMS_MASTER_CLOCK / 256) <<
                             (cms.frequencyLatch[chip][voice] >> 8)) /
                         (511 - (cms.frequencyLatch[chip][voice] & 255));
                     break;
@@ -168,12 +190,12 @@ CMS_FORCE_INLINE void cms_out(const uint16_t address, const uint8_t value) {
                         ((value & 0x70) << 4);
 
                     cms.voiceFrequency[chip][voice] =
-                        ((CMS_MASTER_CLOCK / 512) <<
+                        ((CMS_MASTER_CLOCK / 256) <<
                             (cms.frequencyLatch[chip][voice] >> 8)) /
                         (511 - (cms.frequencyLatch[chip][voice] & 255));
 
                     cms.voiceFrequency[chip][voice + 1] =
-                        ((CMS_MASTER_CLOCK / 512) <<
+                        ((CMS_MASTER_CLOCK / 256) <<
                             (cms.frequencyLatch[chip][voice + 1] >> 8)) /
                         (511 - (cms.frequencyLatch[chip][voice + 1] & 255));
                     break;
