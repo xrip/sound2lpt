@@ -49,7 +49,7 @@ CMS_FORCE_INLINE void cms_init(void) {
 }
 
 CMS_FORCE_INLINE void cms_sample(int32_t output[2]) {
-    static const uint16_t cmsNoiseFrequencyTable[4] = {
+    static constexpr uint16_t cmsNoiseFrequencyTable[4] = {
         CMS_NOISE_FREQ_256,
         CMS_NOISE_FREQ_512,
         CMS_NOISE_FREQ_1024,
@@ -206,9 +206,9 @@ CMS_FORCE_INLINE uint8_t cms_in(const uint16_t address) {
         case 0x0a:
         case 0x0b:
             return cms.latchedData;
+        default:
+            return 0xff;
     }
-
-    return 0xff;
 }
 
 #undef CMS_FORCE_INLINE
